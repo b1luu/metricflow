@@ -1542,3 +1542,56 @@ func TestAGridMismatchStartsEmptyAndSaysSo(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeSnapshotRejectsNonFiniteFloats(t *testing.T) {
+	if !isFinite(0) || !isFinite(-1.5) || !isFinite(math.MaxFloat64) {
+		t.Error("isFinite rejected a finite float")
+	}
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if isFinite(bad) {
+			t.Errorf("isFinite(%v) = true, want false", bad)
+		}
+	}
+
+	s := newStore()
+	recordNow(s, "svc.metric", 42)
+	good := s.snapshot(time.Now())
+
+	// Layout after header, metric name, and bucket count:
+	// key (8) | count (8) | sum (8) | min (8) | max (8)
+	keyAt := len(snapMagic) + 8 + 4 + 4 + 2 + len("svc.metric") + 4
+	fields := []struct {
+		name   string
+		offset int
+	}{
+		{"sum", keyAt + 16},
+		{"min", keyAt + 24},
+		{"max", keyAt + 32},
+	}
+	badVals := []struct {
+		name string
+		val  float64
+	}{
+		{"NaN", math.NaN()},
+		{"+Inf", math.Inf(1)},
+		{"-Inf", math.Inf(-1)},
+	}
+
+	for _, f := range fields {
+		for _, bv := range badVals {
+			t.Run(f.name+"_"+bv.name, func(t *testing.T) {
+				bad := append([]byte(nil), good...)
+				binary.LittleEndian.PutUint64(bad[f.offset:], math.Float64bits(bv.val))
+				bad = rechecksum(bad)
+
+				_, _, err := decodeSnapshot(bad)
+				if err == nil {
+					t.Fatalf("snapshot with %s=%v was accepted", f.name, bv.val)
+				}
+				if !strings.Contains(err.Error(), "non-finite float") {
+					t.Errorf("error = %q, want 'non-finite float'", err)
+				}
+			})
+		}
+	}
+}

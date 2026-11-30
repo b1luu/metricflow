@@ -355,6 +355,10 @@ func readMetric(r *reader) snapshotMetric {
 	return m
 }
 
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func readBucket(r *reader) (int64, *Agg) {
 	key := int64(r.uint64())
 
@@ -376,6 +380,10 @@ func readBucket(r *reader) (int64, *Agg) {
 		Min:   r.float64(),
 		Max:   r.float64(),
 		h:     &hist{},
+	}
+	if !isFinite(a.Sum) || !isFinite(a.Min) || !isFinite(a.Max) {
+		r.fail(errors.New("bucket contains a non-finite float"))
+		return 0, nil
 	}
 	a.h.zeros = int64(r.uint64())
 	a.h.count = int64(r.uint64())
