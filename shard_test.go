@@ -91,8 +91,6 @@ func TestShardIndexSpreadsSharedPrefixes(t *testing.T) {
 // 5-7 never influence the shard index, so all 1024 variants collapse onto one
 // shard - enough to exhaust a shard's per-shard cardinality cap on its own.
 func TestShardIndexSpreadsCaseFlippedNames(t *testing.T) {
-	t.Skip("fixed in next commit")
-
 	const base = "abcdefghij.load"
 	const variants = 1 << 10 // 1024 distinct names differing only in ASCII case
 
@@ -115,30 +113,11 @@ func TestShardIndexSpreadsCaseFlippedNames(t *testing.T) {
 }
 
 // The hash runs on the ingest hot path, where record() is allocation-free.
-// hash/fnv would have allocated here; this must not.
-func TestFnv32DoesNotAllocate(t *testing.T) {
+// hash/maphash.String / Bytes must not allocate here.
+func TestShardIndexDoesNotAllocate(t *testing.T) {
 	name := "http.latency_ms"
 	if got := testing.AllocsPerRun(1000, func() { _ = shardIndex(name) }); got != 0 {
 		t.Errorf("shardIndex allocated %v times per call, want 0", got)
-	}
-}
-
-// A known-answer test pins the hash itself, so an "optimisation" that
-// silently changes the mapping shows up here rather than as mysterious
-// cross-shard behaviour.
-func TestFnv32KnownValues(t *testing.T) {
-	cases := []struct {
-		in   string
-		want uint32
-	}{
-		{"", 2166136261},  // the offset basis, untouched
-		{"a", 0xe40c292c}, // the canonical FNV-1a test vector
-		{"foobar", 0xbf9cf968},
-	}
-	for _, c := range cases {
-		if got := fnv32(c.in); got != c.want {
-			t.Errorf("fnv32(%q) = %#x, want %#x", c.in, got, c.want)
-		}
 	}
 }
 

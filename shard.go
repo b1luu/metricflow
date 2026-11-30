@@ -1,5 +1,7 @@
 package main
 
+import "hash/maphash"
+
 // Sharding the store's lock.
 //
 // DESIGN §5 measured the ceiling and named the fix: one mutex over the whole
@@ -20,34 +22,26 @@ package main
 // the problem being solved. 32 leaves headroom above typical core counts.
 const shardCount = 32
 
-// fnv32 is FNV-1a over the metric name.
-//
-// Hand-rolled rather than hash/fnv because that returns an interface whose
-// Write takes a []byte - converting the string would allocate, and this runs
-// on the ingest hot path where record() is currently allocation-free (§23).
-// FNV-1a is chosen for being cheap and well-mixed in the low bits, which is
-// what a mask-based shard index reads.
-// Generic over the two ways a name arrives, because the ingest hot path
-// has it as bytes and everything else has it as a string, and len/index
-// work identically on both. One loop rather than two that must agree, and
-// no conversion - fnv32([]byte(name)) would allocate the thing this exists
-// to avoid (§40).
-func fnv32[T string | []byte](s T) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= prime32
-	}
-	return h
-}
+// shardSeed is generated once at process startup so shard assignments are
+// deterministic for the life of the process while preventing a caller from
+// pre-computing colliding metric names to target a single shard's lock or
+// per-shard cardinality cap.
+var shardSeed = maphash.MakeSeed()
 
-// shardIndex maps a metric name to its shard. Deterministic: the same name
-// must always resolve to the same shard, or a metric's buckets would scatter
-// and no single lock would cover them.
+// shardIndex maps a metric name to its shard. Deterministic within a process:
+// the same name always resolves to the same shard, or a metric's buckets would
+// scatter and no single lock would cover them.
+//
+// Generic over string and []byte because the ingest hot path holds a name as
+// bytes while callers hold a string; maphash.String and maphash.Bytes produce
+// identical hashes for equal bytes with zero allocations.
 func shardIndex[T string | []byte](metric T) int {
-	return int(fnv32(metric) & (shardCount - 1))
+	var h uint64
+	switch m := any(metric).(type) {
+	case string:
+		h = maphash.String(shardSeed, m)
+	default:
+		h = maphash.Bytes(shardSeed, any(metric).([]byte))
+	}
+	return int(h & (shardCount - 1))
 }
