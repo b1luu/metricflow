@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -647,5 +649,255 @@ func TestRoutesAreWrappedInPanicRecovery(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("/health returned %d through the recovery wrapper, want 200", rec.Code)
+	}
+}
+
+func TestWriteJSONFailsClosedOnNonFiniteValue(t *testing.T) {
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		rec := httptest.NewRecorder()
+		out := captureLog(t, func() {
+			writeJSON(rec, http.StatusOK, struct {
+				V float64 `json:"v"`
+			}{V: bad})
+		})
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("value %v: status = %d, want 500", bad, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); strings.HasPrefix(ct, "application/json") {
+			t.Errorf("value %v: Content-Type = %q, want non-JSON error", bad, ct)
+		}
+		if !strings.Contains(rec.Body.String(), "internal error") {
+			t.Errorf("value %v: body = %q, want internal error", bad, rec.Body.String())
+		}
+		if !strings.Contains(out, "writeJSON:") {
+			t.Errorf("value %v: marshal error was not logged: %q", bad, out)
+		}
+	}
+
+	// Poisoned store state fails closed on /stats, /series, and /alerts.
+	s := newStore()
+	seedBucket(s, "poison", bucketAt(0), &Agg{Count: 1, Sum: math.NaN(), Min: 1, Max: 1})
+	_ = captureLog(t, func() {
+		rec := httptest.NewRecorder()
+		s.handleStats(rec, httptest.NewRequest(http.MethodGet, "/stats?name=poison", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("/stats on poisoned bucket: status = %d, want 500", rec.Code)
+		}
+
+		rec = httptest.NewRecorder()
+		s.handleSeries(rec, httptest.NewRequest(http.MethodGet, "/series?name=poison", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("/series on poisoned bucket: status = %d, want 500", rec.Code)
+		}
+
+		a, err := newAlerter(time.Now(), s, []Rule{
+			{Name: "r", Metric: "poison", Stat: StatMax, Op: OpGT, Value: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.mu.Lock()
+		a.states["r"].Value = math.Inf(1)
+		a.mu.Unlock()
+		rec = httptest.NewRecorder()
+		a.handleAlerts(rec, httptest.NewRequest(http.MethodGet, "/alerts", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("/alerts on poisoned state: status = %d, want 500", rec.Code)
+		}
+	})
+
+	// Happy path preserves pre-set headers (such as Retry-After).
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Retry-After", "60")
+	writeJSON(rec, http.StatusTooManyRequests, map[string]int{"ok": 1})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Errorf("status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") != "60" {
+		t.Errorf("Retry-After = %q, want 60", rec.Header().Get("Retry-After"))
+	}
+	if rec.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", rec.Header().Get("Content-Type"))
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+	called   bool
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.deadline = t
+	d.called = true
+	return nil
+}
+
+func TestStatusWriterUnwrap(t *testing.T) {
+	inner := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	sw := &statusWriter{ResponseWriter: inner}
+	if sw.Unwrap() != inner {
+		t.Fatal("Unwrap did not return the wrapped ResponseWriter")
+	}
+
+	// Through recoverPanic, ResponseController must reach the underlying writer.
+	want := time.Now().Add(time.Second)
+	h := recoverPanic(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := http.NewResponseController(w).SetReadDeadline(want); err != nil {
+			t.Errorf("SetReadDeadline through recoverPanic failed: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	h.ServeHTTP(inner, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !inner.called || !inner.deadline.Equal(want) {
+		t.Errorf("underlying SetReadDeadline called=%v deadline=%v, want true and %v",
+			inner.called, inner.deadline, want)
+	}
+}
+
+func startTestHTTPServer(t *testing.T) (addr string, s *Store, cleanup func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = newStore()
+	a, err := newAlerter(time.Now(), s, nil)
+	if err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+	srv := newServer(routes(s, a, newLimiter(maxInFlight), newClients()))
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().String(), s, func() {
+		srv.Close()
+		ln.Close()
+	}
+}
+
+func TestIngestSlowBodyReturns408(t *testing.T) {
+	old := ingestReadTimeout
+	ingestReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { ingestReadTimeout = old })
+
+	addr, _, stop := startTestHTTPServer(t)
+	defer stop()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Send complete headers promising 100 bytes, deliver only a prefix, then stall.
+	start := time.Now()
+	if _, err := fmt.Fprint(conn,
+		"POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{\"name\":\"cpu"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("reading 408 response: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Errorf("status = %d, want 408 (body %q)", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "request body read timeout") {
+		t.Errorf("body = %q, want 'request body read timeout'", body)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("took %s to return 408; ingestReadTimeout was not applied", elapsed)
+	}
+}
+
+func TestIngestKeepAliveFollowUpAfterReadDeadline(t *testing.T) {
+	old := ingestReadTimeout
+	ingestReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { ingestReadTimeout = old })
+
+	addr, s, stop := startTestHTTPServer(t)
+	defer stop()
+
+	tr := &http.Transport{
+		DisableKeepAlives:   false,
+		MaxIdleConnsPerHost: 1,
+		MaxConnsPerHost:     1,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	post := func() {
+		t.Helper()
+		resp, err := client.Post("http://"+addr+"/ingest", "application/json",
+			strings.NewReader(ingestJSON("cpu.load", 1)))
+		if err != nil {
+			t.Fatalf("POST /ingest failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	post()
+	// Wait longer than ingestReadTimeout before reusing the keep-alive connection.
+	time.Sleep(250 * time.Millisecond)
+	post()
+
+	if agg, ok := mergeAll(s, "cpu.load"); !ok || agg.Count != 2 {
+		t.Errorf("recorded = %+v (ok=%v), want Count=2", agg, ok)
+	}
+}
+
+func TestIngestOversizedBodyFastCloses413(t *testing.T) {
+	addr, _, stop := startTestHTTPServer(t)
+	defer stop()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Claim 1 MiB Content-Length, send only just past maxIngestBody (4 KiB),
+	// and never send the rest. Because statusWriter.Unwrap() lets
+	// http.MaxBytesReader reach requestTooLarge(), net/http must reply 413
+	// immediately and close the connection instead of draining the remaining ~1 MiB.
+	start := time.Now()
+	partial := strings.Repeat("a", maxIngestBody+512)
+	if _, err := fmt.Fprintf(conn,
+		"POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n%s",
+		1<<20, partial); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("reading 413 response: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", resp.StatusCode)
+	}
+	if !resp.Close {
+		t.Error("413 response did not signal Connection: close (fast-close)")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("took %s for 413; server waited instead of fast-closing", elapsed)
 	}
 }
