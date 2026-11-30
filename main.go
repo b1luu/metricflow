@@ -78,6 +78,15 @@ type shard struct {
 // takes exactly one lock and writes to different metrics don't queue behind
 // each other - which is the ceiling §5 measured.
 type Store struct {
+	// key decides which shard each name lands on (§24). It may only change
+	// while the store is empty and not yet shared: changing it later would
+	// strand every metric already held on a shard nobody looks in.
+	//
+	// First, away from counts. Every ingest reads the key and updates
+	// counts, so sharing a cache line would make every read of the key wait
+	// on another core's write.
+	key shardKey
+
 	shards [shardCount]shard
 
 	// counts is the server's own telemetry (§31). It lives on the Store
@@ -106,19 +115,36 @@ func (s *Store) perShardCap() int {
 	return s.maxPerShard
 }
 
-// newStore returns a ready-to-use Store with every shard's map initialized.
+// newStore returns a ready-to-use Store with every shard's map initialized
+// and its own random shard key.
 func newStore() *Store {
-	s := &Store{}
+	s := &Store{key: newShardKey()}
 	for i := range s.shards {
 		s.shards[i].aggs = make(map[string]map[int64]*Agg)
 	}
 	return s
 }
 
+// adoptKey replaces the store's shard key with one saved in a snapshot, so
+// names land on the shards they were on before the restart.
+//
+// Refused unless the store is empty, because a metric already held would be
+// stranded on its old shard. Must be called before the store is shared: the
+// key is read without a lock on every ingest.
+func (s *Store) adoptKey(key shardKey) error {
+	for i := range s.shards {
+		if len(s.shards[i].aggs) != 0 {
+			return errors.New("the shard key cannot change once the store holds metrics")
+		}
+	}
+	s.key = key
+	return nil
+}
+
 // shardFor returns the shard owning a metric. Callers lock it themselves:
 // the lock scope belongs to the operation, not to the lookup.
 func (s *Store) shardFor(metric string) *shard {
-	return &s.shards[shardIndex(metric)]
+	return &s.shards[shardIndex(s.key, metric)]
 }
 
 // shardForBytes is shardFor for a name the ingest path still holds as bytes.
@@ -126,7 +152,7 @@ func (s *Store) shardFor(metric string) *shard {
 // allow type parameters on methods - the logic that must agree lives in
 // shardIndex, which is generic, so there is nothing here to diverge.
 func (s *Store) shardForBytes(metric []byte) *shard {
-	return &s.shards[shardIndex(metric)]
+	return &s.shards[shardIndex(s.key, metric)]
 }
 
 const (
@@ -815,8 +841,16 @@ func run(ctx context.Context, ln net.Listener) error {
 		case res.from == "":
 			log.Printf("no snapshot at %s yet; starting empty", snapPath)
 		default:
-			log.Printf("restored %d metrics (%d buckets) from %s, %d dropped as stale",
-				res.loaded, res.buckets, res.from, res.dropped)
+			log.Printf("restored %d metrics (%d buckets) from %s; "+
+				"dropped: %d stale, %d over cap, %d reserved",
+				res.loaded, res.buckets, res.from, res.stale, res.overCap, res.reserved)
+			if res.overCap > 0 {
+				// Unlike a stale metric, this one may still be in use, and
+				// its events are refused for as long as its shard is full.
+				log.Printf("WARNING: %d metrics did not fit under the cap of %d per shard "+
+					"and were not restored; they may be refused until space frees up",
+					res.overCap, perShard)
+			}
 		}
 
 		// One write immediately, so a path the operator got wrong is found

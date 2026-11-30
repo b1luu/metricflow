@@ -58,7 +58,17 @@ const (
 	// different version", and the server starts empty once - the cost §32
 	// already accepted for having no format migration, and a cheaper one
 	// than reading a file whose grid cannot be known.
-	snapMagic = "MFSNAP\x00\x02"
+	//
+	// \x03 added the shard key (§24). The magic also stands for the hash the
+	// key is used with, so changing sipHash or shardIndex needs a new one.
+	snapMagic = "MFSNAP\x00\x03"
+
+	// snapMagicV2 is the layout before the shard key. It is still read,
+	// never written: unlike a \x01 file, everything in it is still valid,
+	// and refusing it would lose the whole window on every upgrade. With no
+	// key saved, its names move to new shards once, so a nearly full store
+	// can drop a few metrics on that first restore.
+	snapMagicV2 = "MFSNAP\x00\x02"
 
 	// maxSnapshotBytes bounds what will be read back. The theoretical
 	// maximum is a full store - 32 shards x 1024 metrics x 6 buckets with
@@ -68,6 +78,11 @@ const (
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+// snapshotMode lets only the server's own user read a snapshot, because it
+// holds the shard key (§24). On Windows Go can only set the read-only
+// attribute, so there the directory's ACL decides who can read it.
+const snapshotMode = 0o600
 
 // snapshotInterval is how often the store is written out, and therefore how
 // much a crash costs: at most one interval of aggregates.
@@ -103,6 +118,12 @@ func (s *Store) snapshot(now time.Time) []byte {
 	// in silence: the keys are absolute unix seconds, so nothing about a
 	// key says how wide the bucket it names is meant to be.
 	b = binary.LittleEndian.AppendUint32(b, uint32(bucketWidth/time.Second))
+
+	// The shard key (§24), so the next process puts every name back on the
+	// shard it came from and the cap that held here holds there. It makes
+	// this file a secret.
+	key := s.key.bytes()
+	b = append(b, key[:]...)
 
 	// The metric count is patched in once known, so the store's locks are
 	// never held while counting separately.
@@ -255,20 +276,33 @@ type snapshotMetric struct {
 	buckets map[int64]*Agg
 }
 
+// snapshotHeader is what a snapshot says about itself.
+type snapshotHeader struct {
+	written time.Time
+
+	// key is the shard key the writer used. Zero for a v2 file, which has
+	// none; a v3 file with a zero key is refused.
+	key shardKey
+}
+
 // decodeSnapshot verifies and parses a snapshot, returning the metrics it
-// holds and the time it was written.
-func decodeSnapshot(b []byte) ([]snapshotMetric, time.Time, error) {
-	var zero time.Time
+// holds and its header. Nothing is returned unless the whole file decodes,
+// so a key from a damaged file can never be adopted.
+func decodeSnapshot(b []byte) ([]snapshotMetric, snapshotHeader, error) {
+	var zero snapshotHeader
 
 	if len(b) > maxSnapshotBytes {
 		return nil, zero, fmt.Errorf("snapshot is %d bytes, over the %d-byte limit",
 			len(b), maxSnapshotBytes)
 	}
-	// magic + written-at + grid + count + trailing checksum.
+	// magic + written-at + grid + count + trailing checksum, which is the
+	// smallest v2 file. A v3 file also has a key, and one too short to hold
+	// it fails in the reader.
 	if len(b) < len(snapMagic)+8+4+4+4 {
 		return nil, zero, errors.New("snapshot is too short to be one")
 	}
-	if string(b[:len(snapMagic)]) != snapMagic {
+	magic := string(b[:len(snapMagic)])
+	if magic != snapMagic && magic != snapMagicV2 {
 		return nil, zero, errors.New("not a snapshot, or written by a different version")
 	}
 
@@ -281,11 +315,22 @@ func decodeSnapshot(b []byte) ([]snapshotMetric, time.Time, error) {
 
 	r := &reader{b: body, i: len(snapMagic)}
 
-	written := time.UnixMilli(int64(r.uint64()))
+	hdr := snapshotHeader{written: time.UnixMilli(int64(r.uint64()))}
 	grid := r.uint32()
+	if magic == snapMagic {
+		var key [shardKeySize]byte
+		copy(key[:], r.take(shardKeySize))
+		hdr.key = shardKeyFromBytes(key)
+	}
 	n := r.uint32()
 	if r.err != nil {
 		return nil, zero, r.err
+	}
+
+	// No real key is all zeros, so this file was not written properly, and
+	// adopting it would make shard assignment predictable to everyone.
+	if magic == snapMagic && hdr.key == (shardKey{}) {
+		return nil, zero, errors.New("snapshot has an all-zero shard key")
 	}
 
 	// A snapshot is only meaningful under the grid that wrote it.
@@ -325,7 +370,7 @@ func decodeSnapshot(b []byte) ([]snapshotMetric, time.Time, error) {
 	if r.remaining() != 0 {
 		return nil, zero, fmt.Errorf("snapshot has %d trailing bytes", r.remaining())
 	}
-	return out, written, nil
+	return out, hdr, nil
 }
 
 // readMetric, readBucket and readHistBuckets report failure through r.err,
@@ -419,13 +464,29 @@ func readHistBuckets(r *reader) map[int32]int64 {
 	return m
 }
 
+// loadResult counts the metrics load took and, by reason, the ones it left.
+//
+// The reasons are separate because they mean different things. A stale
+// metric is retention working (§10). One over the cap may still be in use,
+// and calling that stale hid it. A reserved one means the file was not
+// written by this server.
+type loadResult struct {
+	loaded  int
+	buckets int
+
+	stale    int
+	overCap  int
+	reserved int
+}
+
 // load inserts a decoded snapshot into the store, dropping anything that has
 // aged out since it was written.
 //
 // It reports what it took and what it left behind, because both are things
 // an operator wants in the log: a restart that silently restored a third of
 // its metrics would look exactly like one that restored all of them.
-func (s *Store) load(metrics []snapshotMetric, now time.Time) (loaded, dropped, buckets int) {
+func (s *Store) load(metrics []snapshotMetric, now time.Time) loadResult {
+	var res loadResult
 	cutoff := windowStart(now, window)
 
 	for _, m := range metrics {
@@ -438,13 +499,13 @@ func (s *Store) load(metrics []snapshotMetric, now time.Time) (loaded, dropped, 
 			}
 		}
 		if len(live) == 0 {
-			dropped++
+			res.stale++
 			continue
 		}
 		// The reserved namespace is never written, so a file containing it
 		// was not written by this server. Refused rather than trusted.
 		if reserved(m.name) {
-			dropped++
+			res.reserved++
 			continue
 		}
 
@@ -455,16 +516,16 @@ func (s *Store) load(metrics []snapshotMetric, now time.Time) (loaded, dropped, 
 		// be able to exceed it just because the data used to fit.
 		if _, exists := sh.aggs[m.name]; !exists && len(sh.aggs) >= s.perShardCap() {
 			sh.mu.Unlock()
-			dropped++
+			res.overCap++
 			continue
 		}
 		sh.aggs[m.name] = live
 		sh.mu.Unlock()
 
-		loaded++
-		buckets += len(live)
+		res.loaded++
+		res.buckets += len(live)
 	}
-	return loaded, dropped, buckets
+	return res
 }
 
 // snapshotter owns one snapshot file, the generation behind it, and the
@@ -534,6 +595,17 @@ func (sn *snapshotter) write(now time.Time) error {
 		}
 	}()
 
+	// Before the first byte, so the key is never in a file others can read.
+	// CreateTemp already asks for this mode; setting it here makes it a
+	// property of this code. If it cannot be set the write fails, rather
+	// than leaving the key somewhere it cannot be protected.
+	//
+	// Every write makes a new file, so one left with wider permissions is
+	// replaced rather than reused: the current file by the first write, and
+	// the previous one when the second write rotates.
+	if err := tmp.Chmod(snapshotMode); err != nil {
+		return fmt.Errorf("restricting the snapshot's permissions: %w", err)
+	}
 	if _, err := tmp.Write(data); err != nil {
 		return fmt.Errorf("writing the snapshot: %w", err)
 	}
@@ -605,10 +677,8 @@ func syncDir(dir string) {
 
 // restoreResult is what a startup restore did, and what it could not do.
 type restoreResult struct {
-	from     string // the file actually loaded; empty if none was usable
-	loaded   int
-	dropped  int
-	buckets  int
+	loadResult
+	from     string   // the file actually loaded; empty if none was usable
 	problems []string // why the newer candidates were passed over
 }
 
@@ -636,15 +706,27 @@ func (sn *snapshotter) restore(now time.Time) restoreResult {
 			continue
 		}
 
-		metrics, _, err := decodeSnapshot(data)
+		metrics, hdr, err := decodeSnapshot(data)
 		if err != nil {
 			res.problems = append(res.problems,
 				fmt.Sprintf("%s is unusable: %v", candidate, err))
 			continue
 		}
 
+		// The key comes from the file being loaded, not from whichever was
+		// tried first: the two generations can hold different keys. It must
+		// be in place before load, which uses it to pick each name's shard.
+		// A v2 file has no key, so the store keeps its own random one.
+		if hdr.key != (shardKey{}) {
+			if err := sn.store.adoptKey(hdr.key); err != nil {
+				res.problems = append(res.problems,
+					fmt.Sprintf("%s was not loaded: %v", candidate, err))
+				continue
+			}
+		}
+
 		res.from = candidate
-		res.loaded, res.dropped, res.buckets = sn.store.load(metrics, now)
+		res.loadResult = sn.store.load(metrics, now)
 		return res
 	}
 	return res

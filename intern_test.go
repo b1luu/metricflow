@@ -144,9 +144,9 @@ func TestBothNameFormsAgree(t *testing.T) {
 	// must agree or a metric would be written to one shard and looked up
 	// in another.
 	for _, n := range []string{"a", "cpu.load", "svc.checkout.latency_ms", ""} {
-		if shardIndex(n) != shardIndex([]byte(n)) {
+		if shardIndex(testShardKey, n) != shardIndex(testShardKey, []byte(n)) {
 			t.Errorf("name %q hashes to shard %d as a string and %d as bytes",
-				n, shardIndex(n), shardIndex([]byte(n)))
+				n, shardIndex(testShardKey, n), shardIndex(testShardKey, []byte(n)))
 		}
 	}
 }

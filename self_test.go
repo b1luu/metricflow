@@ -87,7 +87,7 @@ func TestSelfMetricsAreRecordedEvenWhenTheStoreIsFull(t *testing.T) {
 	ts := now.UnixMilli()
 
 	// Fill one shard completely, then confirm it really is full.
-	names := namesForShard(t, 0, maxMetricsPerShard+1)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+1)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)
@@ -101,7 +101,7 @@ func TestSelfMetricsAreRecordedEvenWhenTheStoreIsFull(t *testing.T) {
 	reservedOnFullShard := ""
 	for i := 0; reservedOnFullShard == ""; i++ {
 		n := fmt.Sprintf("%sprobe.%d", selfPrefix, i)
-		if shardIndex(n) == 0 {
+		if shardIndex(s.key, n) == 0 {
 			reservedOnFullShard = n
 		}
 	}

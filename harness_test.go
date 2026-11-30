@@ -402,11 +402,13 @@ func TestConcurrentRecordAcrossShardsIsExact(t *testing.T) {
 	}
 
 	// This test only says anything about sharding if the names actually
-	// span shards. The hash is deterministic, so this cannot flake: it
-	// either holds for these names or it never does.
+	// span shards, so the store gets a fixed key: with a random one, whether
+	// they do would change from run to run.
+	s := newStore()
+	s.key = testShardKey
 	spread := map[int]bool{}
 	for _, n := range names {
-		spread[shardIndex(n)] = true
+		spread[shardIndex(s.key, n)] = true
 	}
 	if len(spread) != shardCount {
 		t.Fatalf("%d metric names covered %d of %d shards - the test would not "+
@@ -414,7 +416,6 @@ func TestConcurrentRecordAcrossShardsIsExact(t *testing.T) {
 			metrics, len(spread), shardCount)
 	}
 
-	s := newStore()
 	now := time.Now()
 	ts := now.UnixMilli()
 
@@ -470,9 +471,9 @@ func TestConcurrentCollidingMetricsStaySeparate(t *testing.T) {
 		perWriter = 500
 	)
 
-	a, b := collidingNames(t)
-
 	s := newStore()
+	a, b := collidingNames(t, s)
+
 	now := time.Now()
 	ts := now.UnixMilli()
 
@@ -527,12 +528,12 @@ func TestConcurrentCollidingMetricsStaySeparate(t *testing.T) {
 // collidingNames finds two distinct metric names that hash to one shard.
 // With shardCount shards a collision turns up within a few dozen tries; the
 // search is bounded so a hash change fails the test rather than hanging.
-func collidingNames(t *testing.T) (string, string) {
+func collidingNames(t *testing.T, s *Store) (string, string) {
 	t.Helper()
 	seen := map[int]string{}
 	for i := 0; i < 10000; i++ {
 		n := fmt.Sprintf("collide.%d", i)
-		idx := shardIndex(n)
+		idx := shardIndex(s.key, n)
 		if prev, ok := seen[idx]; ok {
 			return prev, n
 		}
@@ -1308,7 +1309,7 @@ func TestCardinalityCapIsExactUnderConcurrentCreation(t *testing.T) {
 
 	// Twice the cap of names, all on one shard, so the writers genuinely
 	// contend for the last slots rather than running out of candidates.
-	names := namesForShard(t, 0, maxMetricsPerShard*2)
+	names := namesForShard(t, s, 0, maxMetricsPerShard*2)
 
 	var (
 		created  atomic.Int64
@@ -1377,7 +1378,7 @@ func TestRejectedCardinalityEventsAreNeverRecorded(t *testing.T) {
 
 	// One shard's worth of names plus a flood of new ones on the same shard,
 	// so most of the traffic is refused.
-	names := namesForShard(t, 0, maxMetricsPerShard+writers*perWriter)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+writers*perWriter)
 
 	var (
 		accepted atomic.Int64

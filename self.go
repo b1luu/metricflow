@@ -120,8 +120,8 @@ const maxSelfMetrics = 18
 
 // reserved reports whether a metric name belongs to the server rather than
 // to a client.
-// Generic for the same reason fnv32 is: the ingest hot path holds a name as
-// bytes and everything else holds it as a string, and this must give the
+// Generic for the same reason shardIndex is: the ingest hot path holds a name
+// as bytes and everything else holds it as a string, and this must give the
 // same answer to both without converting one into the other (§40).
 func reserved[T string | []byte](name T) bool {
 	if len(name) < len(selfPrefix) {
