@@ -571,6 +571,104 @@ jobs:
 
           kill -TERM "$(cat server.pid)" || true
 
+      # The four metrics above fit wherever they land, so they cannot show a
+      # shard key lost across a restart. A full store can: any name that
+      # moves to another shard can push that shard past its cap. Real
+      # processes, because each one starts with its own random key and has
+      # to take the saved one instead.
+      - name: a full store must survive a restart with nothing dropped
+        env:
+          METRICFLOW_SNAPSHOT: full.bin
+          METRICFLOW_MAX_METRICS: "320"
+        run: |
+          start() {
+            ./metricflow > "$1" 2>&1 &
+            echo $! > server.pid
+            for i in $(seq 1 50); do
+              curl -sf localhost:8080/health > /dev/null && return 0
+              sleep 0.2
+            done
+            echo "the server did not start"; cat "$1"; return 1
+          }
+          wait_gone() {
+            for i in $(seq 1 100); do
+              kill -0 "$(cat server.pid)" 2>/dev/null || return 0
+              sleep 0.2
+            done
+            echo "the server did not exit"; return 1
+          }
+
+          kill -TERM "$(cat server.pid)" 2>/dev/null || true
+          wait_gone
+
+          start full1.log
+          # 2000 names for 320 slots, so every shard fills. 50 per client
+          # stays under the limit of 64 new names each, so the only names
+          # refused are the ones over the cap.
+          python3 - <<'PY'
+          import json, time, urllib.error, urllib.request
+
+          for c in range(40):
+              ts = int(time.time() * 1000)
+              body = "".join(
+                  json.dumps({"name": "full.%d" % n, "value": n + 1, "ts": ts}) + "\n"
+                  for n in range(c * 50, c * 50 + 50))
+              req = urllib.request.Request(
+                  "http://localhost:8080/ingest/batch", body.encode(),
+                  {"X-Client-ID": "full-%d" % c,
+                   "Content-Type": "application/x-ndjson"})
+              try:
+                  urllib.request.urlopen(req).read()
+              except urllib.error.HTTPError as e:
+                  if e.code != 429:
+                      raise
+          PY
+          curl -sf "localhost:8080/stats?prefix=full." > full-before.json
+          kill -TERM "$(cat server.pid)"
+          wait_gone
+          cp full.bin full-before.bin
+
+          start full2.log
+          curl -sf "localhost:8080/stats?prefix=full." > full-after.json
+          kill -TERM "$(cat server.pid)"
+          wait_gone
+
+          python3 - <<'PY'
+          import json, sys
+
+          def load(path):
+              with open(path) as f:
+                  return json.load(f)["metrics"]
+
+          before, after = load("full-before.json"), load("full-after.json")
+
+          # The server's own metrics take at most 18 of the 320 slots.
+          if not 302 <= len(before) <= 320:
+              sys.exit("the store held %d client metrics, not a full store; "
+                       "this proves nothing" % len(before))
+
+          lost = sorted(set(before) - set(after))
+          if lost:
+              sys.exit("%d of %d metrics were dropped by the restart, such as %s"
+                       % (len(lost), len(before), lost[0]))
+          for name, b in before.items():
+              for field in ("count", "avg", "min", "max"):
+                  if after[name][field] != b[field]:
+                      sys.exit("%s %s = %r after the restart, %r before"
+                               % (name, field, after[name][field], b[field]))
+
+          # The key follows the magic (8), written-at (8) and grid (4).
+          # Compared but never printed: it is a secret.
+          def key(path):
+              with open(path, "rb") as f:
+                  return f.read()[20:36]
+
+          if key("full-before.bin") != key("full.bin"):
+              sys.exit("the shard key changed across the restart")
+
+          print("%d metrics in a full store all survived, under the same key" % len(before))
+          PY
+
   # §35: a client is billed for the work its queries cause, not the number of
   # requests it makes. Its own job because it needs a store with thousands of
   # metrics in it, which no other job wants to pay for.

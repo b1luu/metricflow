@@ -1909,3 +1909,105 @@ func TestSnapshotFilesAreOnlyReadableByTheirOwner(t *testing.T) {
 	check(path)
 	check(path + ".prev")
 }
+
+// --- a full store across restarts (§24, §27) ---
+
+// Every shard is exactly at its cap, so one name moving to another shard
+// means a dropped metric. That is what a key lost across a restart does, and
+// a store with room to spare cannot show it.
+//
+// Two restarts through run(), because the first only proves the key can be
+// read: the second fails unless the first process saved it again.
+func TestAFullStoreSurvivesRestartsWithNothingDropped(t *testing.T) {
+	const perShard = 10
+	const total = perShard * shardCount
+	t.Setenv("METRICFLOW_MAX_METRICS", fmt.Sprint(total))
+	path := filepath.Join(t.TempDir(), "snap.bin")
+
+	// Fixed keys, so the store is exactly full and the control below always
+	// drops the same names. The file is written directly because over HTTP
+	// the server's own metrics would take some of the slots.
+	src := newStore()
+	src.key = testShardKey
+	src.maxPerShard = perShard
+	now := time.Now()
+	want := map[string]float64{}
+	for shard := 0; shard < shardCount; shard++ {
+		names := namesForShard(t, src, shard, perShard+1)
+		for _, name := range names[:perShard] {
+			v := float64(len(want) + 1)
+			if err := src.record(now, Event{Name: name, Value: v, TS: now.UnixMilli()}); err != nil {
+				t.Fatal(err)
+			}
+			want[name] = v
+		}
+		err := src.record(now, Event{Name: names[perShard], Value: 1, TS: now.UnixMilli()})
+		if !errors.Is(err, errCardinality) {
+			t.Fatalf("setup: shard %d is not full (err = %v)", shard, err)
+		}
+	}
+	if err := newSnapshotter(src, path).write(now); err != nil {
+		t.Fatal(err)
+	}
+
+	// The control: the same metrics under a different key do not all fit.
+	// Without this, the checks below could pass on a store that had room.
+	metrics, _, err := decodeSnapshot(src.snapshot(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := newStore()
+	other.key = otherShardKey
+	other.maxPerShard = perShard
+	if loaded, dropped, _ := other.load(metrics, now); dropped == 0 || loaded+dropped != total {
+		t.Fatalf("control: loaded %d and dropped %d of %d under a different key, want some dropped",
+			loaded, dropped, total)
+	}
+
+	for restart := 1; restart <= 2; restart++ {
+		addr, stop := runUntil(t, path)
+
+		got := fetchStats(t, addr, "?prefix=card.").Metrics
+		if len(got) != total {
+			t.Errorf("restart %d: %d metrics, want all %d", restart, len(got), total)
+		}
+		for name, v := range want {
+			m, ok := got[name]
+			if !ok {
+				t.Errorf("restart %d: %s was dropped", restart, name)
+				continue
+			}
+			if m.Count != 1 || m.Min != v || m.Max != v || m.Avg != v {
+				t.Errorf("restart %d: %s = %+v, want one observation of %v", restart, name, m, v)
+			}
+		}
+
+		// The server's own metrics are let in past the cap. Wait for them,
+		// so the next snapshot is taken with some shards over their cap.
+		deadline := time.Now().Add(10 * time.Second)
+		for len(fetchStats(t, addr, "?prefix="+selfPrefix).Metrics) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("no self-metrics were recorded")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, hdr, err := decodeSnapshot(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.key != testShardKey {
+			t.Errorf("restart %d: the saved shard key changed", restart)
+		}
+		if len(saved) != total {
+			t.Errorf("restart %d: the file holds %d metrics, want %d", restart, len(saved), total)
+		}
+	}
+}
