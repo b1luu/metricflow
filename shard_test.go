@@ -86,6 +86,34 @@ func TestShardIndexSpreadsSharedPrefixes(t *testing.T) {
 	}
 }
 
+// Adversarial case: distinct names that differ only in bit 5 (ASCII case flips)
+// share identical low-5-bit byte values. Under FNV-1a masked with & 31, bits
+// 5-7 never influence the shard index, so all 1024 variants collapse onto one
+// shard - enough to exhaust a shard's per-shard cardinality cap on its own.
+func TestShardIndexSpreadsCaseFlippedNames(t *testing.T) {
+	t.Skip("fixed in next commit")
+
+	const base = "abcdefghij.load"
+	const variants = 1 << 10 // 1024 distinct names differing only in ASCII case
+
+	seen := make(map[int]int)
+	buf := []byte(base)
+	for mask := 0; mask < variants; mask++ {
+		copy(buf, base)
+		for bit := 0; bit < 10; bit++ {
+			if mask&(1<<bit) != 0 {
+				buf[bit] ^= 0x20 // flip bit 5: 'a'..'j' <-> 'A'..'J'
+			}
+		}
+		seen[shardIndex(string(buf))]++
+	}
+
+	if len(seen) < shardCount/2 {
+		t.Errorf("%d case-flipped names collapsed into %d of %d shards (distribution: %v)",
+			variants, len(seen), shardCount, seen)
+	}
+}
+
 // The hash runs on the ingest hot path, where record() is allocation-free.
 // hash/fnv would have allocated here; this must not.
 func TestFnv32DoesNotAllocate(t *testing.T) {
