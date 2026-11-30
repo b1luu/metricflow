@@ -99,6 +99,11 @@ const (
 	// time the sweeper has long since reclaimed its earlier names.
 	maxNewNamesPerEpoch = 64
 	nameEpoch           = bucketWidth
+
+	// clientIdleTTL is how long an idle tracked identity remains in the
+	// table before its slot may be reclaimed when the table is full.
+	// Tied to window (60s), the server's retention horizon.
+	clientIdleTTL = window
 )
 
 // parseClientID returns the caller's identity, or an error if the header is
@@ -112,6 +117,12 @@ func parseClientID(r *http.Request) (string, error) {
 	raw := strings.TrimSpace(r.Header.Get(clientHeader))
 	if raw == "" {
 		return defaultClient, nil
+	}
+	// Reserved bucket names cannot be claimed via the header: allowing a
+	// caller to send X-Client-ID: anonymous or overflow would let it
+	// deliberately target the shared fallback buckets.
+	if raw == defaultClient || raw == overflowClient {
+		return "", fmt.Errorf("%s %q is reserved", clientHeader, raw)
 	}
 	if len(raw) > maxClientIDLen {
 		return "", fmt.Errorf("%s is %d bytes, over the %d-byte limit",
@@ -132,6 +143,11 @@ func parseClientID(r *http.Request) (string, error) {
 // client is one caller's share of the limits.
 type client struct {
 	inFlight atomic.Int64
+
+	// lastSeen is when this identity last resolved through clients.getAt.
+	// Guarded by clients.mu rather than c.mu so idle eviction never takes
+	// per-client locks while holding the table lock.
+	lastSeen time.Time
 
 	// Guarded by mu rather than atomics because the counter and the epoch
 	// it belongs to have to change together. The cost is irrelevant: this
@@ -227,7 +243,7 @@ func (c *client) allowQuery(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.queryEpoch != epoch {
+	if epoch > c.queryEpoch {
 		c.queryEpoch, c.querySpent = epoch, 0
 	}
 	return c.querySpent < maxQueryCostPerEpoch
@@ -244,7 +260,7 @@ func (c *client) chargeQuery(now time.Time, cost int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.queryEpoch != epoch {
+	if epoch > c.queryEpoch {
 		c.queryEpoch, c.querySpent = epoch, 0
 	}
 	c.querySpent += cost
@@ -268,7 +284,9 @@ func (c *client) allowNewName(now time.Time) bool {
 	// The window is derived from the clock rather than reset by a ticker,
 	// so there is no third background loop to run, supervise and shut down
 	// - and a client that goes quiet needs no cleanup to stop counting.
-	if c.epoch != epoch {
+	// Monotonic (> rather than !=) so a delayed request from an earlier
+	// epoch or a backward NTP step cannot wipe the current epoch's count.
+	if epoch > c.epoch {
 		c.epoch, c.created = epoch, 0
 	}
 	if c.created >= maxNewNamesPerEpoch {
@@ -280,8 +298,15 @@ func (c *client) allowNewName(now time.Time) bool {
 
 // clients is the bounded table of per-client state.
 type clients struct {
-	mu   sync.Mutex
-	byID map[string]*client
+	// Dedicated fallback buckets live outside byID so anonymous callers are
+	// never displaced into overflow even if byID filled first, and byID
+	// stays strictly bounded to maxClients named identities.
+	anon     client
+	overflow client
+
+	mu        sync.Mutex
+	byID      map[string]*client
+	nextEvict time.Time
 }
 
 func newClients() *clients {
@@ -296,22 +321,69 @@ func newClients() *clients {
 // - and a batch of 10000 events takes it once. Sharding this would be
 // optimising the wrong thing.
 func (cs *clients) get(id string) *client {
+	return cs.getAt(id, time.Now())
+}
+
+// getAt is get with an explicit clock so idle eviction boundaries are
+// deterministically testable without sleeping.
+func (cs *clients) getAt(id string, now time.Time) *client {
+	if id == defaultClient {
+		return &cs.anon
+	}
+
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 
 	if c, ok := cs.byID[id]; ok {
+		c.lastSeen = now
 		return c
 	}
+	if len(cs.byID) >= maxClients && !now.Before(cs.nextEvict) {
+		cs.evictIdleLocked(now)
+	}
 	if len(cs.byID) >= maxClients {
-		id = overflowClient
-		if c, ok := cs.byID[id]; ok {
-			return c
-		}
+		return &cs.overflow
 	}
 
-	c := &client{}
+	c := &client{lastSeen: now}
 	cs.byID[id] = c
 	return c
+}
+
+// evictIdle removes tracked identities that have no in-flight requests and
+// have been idle for at least clientIdleTTL, returning how many were removed.
+func (cs *clients) evictIdle(now time.Time) int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.evictIdleLocked(now)
+}
+
+func (cs *clients) evictIdleLocked(now time.Time) int {
+	evicted := 0
+	var earliest time.Time
+	for id, c := range cs.byID {
+		if c.inFlight.Load() == 0 && !now.Before(c.lastSeen.Add(clientIdleTTL)) {
+			delete(cs.byID, id)
+			evicted++
+			continue
+		}
+		if earliest.IsZero() || c.lastSeen.Before(earliest) {
+			earliest = c.lastSeen
+		}
+	}
+	if len(cs.byID) >= maxClients {
+		// Throttle the next eviction scan until the oldest surviving entry
+		// could expire (or at least 1s if an in-flight entry is already past
+		// clientIdleTTL) so overflow traffic does not scan the map per request.
+		next := earliest.Add(clientIdleTTL)
+		if !next.After(now) {
+			next = now.Add(time.Second)
+		}
+		cs.nextEvict = next
+	} else {
+		cs.nextEvict = time.Time{}
+	}
+	return evicted
 }
 
 // tracked is how many identities the table holds. For tests and for the

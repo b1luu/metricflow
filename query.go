@@ -22,7 +22,6 @@ package main
 // cannot raise.
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -311,17 +310,23 @@ func (s *Store) handleStats(w http.ResponseWriter, r *http.Request) {
 	// An exact ?name= set costs no walk at all, which is the difference
 	// between a dashboard polling six known metrics for six units and
 	// paying six hundred for the privilege of six full-store scans (§37).
+	// Named queries still bill per requested name rather than per existing
+	// name (each miss takes a shard lock and map probe), and scans floor at
+	// 1 even on an empty store (each scan locks every shard).
 	var (
 		names   []string
 		matched int
 		walked  int
+		cost    int64
 	)
 	if len(q.names) > 0 {
 		names, matched = s.lookupNames(q)
+		cost = queryCost(0, len(q.names))
 	} else {
 		names, matched, walked = s.selectNames(q)
+		cost = max(int64(1), queryCost(walked, len(names)))
 	}
-	c.chargeQuery(now, queryCost(walked, len(names)))
+	c.chargeQuery(now, cost)
 
 	cutoff := windowStart(now, q.window)
 
@@ -361,8 +366,5 @@ func (s *Store) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	// Nothing useful to do if this fails: the client hung up mid-read, or
-	// the socket broke. Status and headers are already sent. Ignore it.
-	_ = json.NewEncoder(w).Encode(resp)
+	writeJSON(w, http.StatusOK, resp)
 }

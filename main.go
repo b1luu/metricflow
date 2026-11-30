@@ -1,15 +1,15 @@
 package main
 
 import (
-	"bytes"
 	"context"       // shutdown deadline + signal-cancelled context
 	"errors"        // errors.As, to classify a read failure
 	"fmt"           // formatted printing (stdout + http responses)
 	"io"            // io.ReadAll, to slurp the request body
 	"log"           // server lifecycle messages
+	"math"          // IsNaN, IsInf, Abs, to reject non-finite or extreme values
 	"net"           // net.Listen, so run() can be handed a test listener
 	"net/http"      // the HTTP server and routing
-	"os"            // os.Interrupt
+	"os"            // os.Interrupt, os.ErrDeadlineExceeded
 	"os/signal"     // catch Ctrl-C / SIGTERM
 	"runtime/debug" // Stack, so a recovered panic is still diagnosable
 	"strconv"       // Retry-After, which is seconds as a string
@@ -138,6 +138,12 @@ const (
 	// maxIngestBody caps the /ingest request body. One event is a few
 	// hundred bytes; anything past this is a mistake or an attack.
 	maxIngestBody = 4 << 10 // 4 KiB
+
+	// maxEventValue bounds individual observation magnitudes. float64 tops
+	// out near 1.8e308, so capping events at 1e100 leaves over 200 orders
+	// of magnitude of headroom against Sum accumulation or Max-Min increase
+	// overflowing to Inf, which encoding/json refuses to marshal.
+	maxEventValue = 1e100
 )
 
 // record folds one event into its metric's running aggregate.
@@ -460,6 +466,15 @@ func validateEventName[T string | []byte](now time.Time, name T, ev Event) error
 	if reserved(name) {
 		return fmt.Errorf("%q is reserved for the server's own metrics", selfPrefix)
 	}
+	// Non-finite values and magnitudes near float64's ceiling poison
+	// aggregates: Sum or Max-Min can overflow to Inf or NaN, which
+	// encoding/json cannot marshal on /stats or /series.
+	if math.IsNaN(ev.Value) || math.IsInf(ev.Value, 0) {
+		return errors.New("value must be finite")
+	}
+	if math.Abs(ev.Value) > maxEventValue {
+		return fmt.Errorf("value magnitude exceeds the %g limit", maxEventValue)
+	}
 	if ev.TS == 0 {
 		return errors.New("ts is required (unix milliseconds)")
 	}
@@ -482,6 +497,11 @@ func validateEventName[T string | []byte](now time.Time, name T, ev Event) error
 
 // handleIngest: POST /ingest - accept one metric event as a JSON body.
 func (s *Store) handleIngest(w http.ResponseWriter, r *http.Request) {
+	// Tighten the read deadline for a single-event body: one event is at
+	// most 4 KiB and arrives in one packet, whereas the server-wide
+	// readTimeout (30s) is sized for 1 MiB batches.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(ingestReadTimeout))
+
 	// Read the whole body, but refuse to buffer an unbounded amount -
 	// MaxBytesReader makes ReadAll fail once the limit is passed.
 	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBody)
@@ -490,6 +510,10 @@ func (s *Store) handleIngest(w http.ResponseWriter, r *http.Request) {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			http.Error(w, "request body read timeout", http.StatusRequestTimeout)
 			return
 		}
 		http.Error(w, "could not read body", http.StatusBadRequest)
@@ -506,10 +530,10 @@ func (s *Store) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// parseEvent reads one value and stops. This endpoint takes exactly one
-	// event, so anything after it but whitespace is a malformed request -
+	// event, so anything after it but JSON whitespace is a malformed request -
 	// which is what json.Unmarshal used to enforce by requiring the whole
 	// body to be a single value.
-	if len(bytes.TrimSpace(body[n:])) != 0 {
+	if !isJSONSpaceOnly(body[n:]) {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
@@ -580,18 +604,25 @@ func routes(s *Store, a *Alerter, l *limiter, cs *clients) http.Handler {
 	mux := http.NewServeMux()
 
 	// Shed-able: real work, and the traffic a firehose actually consists of.
-	limited := map[string]http.HandlerFunc{
-		"/ingest":       allow(http.MethodPost, s.handleIngest),
-		"/ingest/batch": allow(http.MethodPost, s.handleIngestBatch),
-		"/stats":        allow(http.MethodGet, s.handleStats),
-		"/series":       allow(http.MethodGet, s.handleSeries),
-		"/alerts":       allow(http.MethodGet, a.handleAlerts),
+	limited := []struct {
+		path   string
+		method string
+		h      http.HandlerFunc
+	}{
+		{"/ingest", http.MethodPost, s.handleIngest},
+		{"/ingest/batch", http.MethodPost, s.handleIngestBatch},
+		{"/stats", http.MethodGet, s.handleStats},
+		{"/series", http.MethodGet, s.handleSeries},
+		{"/alerts", http.MethodGet, a.handleAlerts},
 	}
-	// identify wraps the limiter rather than the other way round, because
-	// the limiter needs to know who the caller is before deciding whether
-	// to admit them (§29).
-	for path, h := range limited {
-		mux.Handle(path, cs.identify(l.limit(h)))
+	// Method gating sits outside identify and the limiter so a wrong-method
+	// request gets 405 without populating the clients table or taking a
+	// limiter slot. identify wraps the limiter rather than the other way
+	// round, because the limiter needs to know who the caller is before
+	// deciding whether to admit them (§29).
+	for _, r := range limited {
+		wrapped := cs.identify(l.limit(r.h))
+		mux.HandleFunc(r.path, allow(r.method, wrapped.ServeHTTP))
 	}
 
 	// /health is outside identify as well as outside the limiter, and for

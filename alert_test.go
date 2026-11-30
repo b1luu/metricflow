@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1120,4 +1121,95 @@ func TestAlertsRefusesAClientOverItsBudget(t *testing.T) {
 	if rec.Header().Get("Retry-After") == "" {
 		t.Error("a refusal with no Retry-After tells the client nothing")
 	}
+}
+
+func TestRuleValidateRejectsNonFiniteValue(t *testing.T) {
+	base := Rule{Name: "r", Metric: "m", Stat: StatMax, Op: OpGT}
+
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		r := base
+		r.Value = bad
+		err := r.Validate()
+		if err == nil {
+			t.Errorf("Rule{Value: %v}.Validate() = nil, want error", bad)
+			continue
+		}
+		if !strings.Contains(err.Error(), "value must be finite") {
+			t.Errorf("Rule{Value: %v}.Validate() = %q, want 'value must be finite'", bad, err)
+		}
+		if _, err := newAlerter(time.Now(), newStore(), []Rule{r}); err == nil {
+			t.Errorf("newAlerter accepted non-finite threshold %v", bad)
+		}
+	}
+
+	for _, ok := range []float64{0, -1e100, 1e100} {
+		r := base
+		r.Value = ok
+		if err := r.Validate(); err != nil {
+			t.Errorf("Rule{Value: %v}.Validate() = %v, want nil", ok, err)
+		}
+	}
+}
+
+func TestAlertsEmptyAndFilteredScansStillCost(t *testing.T) {
+	t.Run("empty rule set costs 1", func(t *testing.T) {
+		a, err := newAlerter(time.Now(), newStore(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &client{}
+		req := httptest.NewRequest(http.MethodGet, "/alerts", nil)
+		req = req.WithContext(withClient(req.Context(), c, "tester"))
+		rec := httptest.NewRecorder()
+		a.handleAlerts(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d", rec.Code)
+		}
+
+		c.mu.Lock()
+		spent := c.querySpent
+		c.mu.Unlock()
+		if spent != 1 {
+			t.Errorf("empty /alerts cost %d, want 1", spent)
+		}
+	})
+
+	t.Run("large filtered scan matching nothing charges walk cost", func(t *testing.T) {
+		a := alertsWith(t, 1000) // all start in StateNoData
+		c := &client{}
+		req := httptest.NewRequest(http.MethodGet, "/alerts?state=firing", nil)
+		req = req.WithContext(withClient(req.Context(), c, "tester"))
+		rec := httptest.NewRecorder()
+		a.handleAlerts(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d", rec.Code)
+		}
+
+		want := queryCost(1000, 0)
+		c.mu.Lock()
+		spent := c.querySpent
+		c.mu.Unlock()
+		if spent != want {
+			t.Errorf("filtered empty scan of 1000 rules cost %d, want %d", spent, want)
+		}
+	})
+
+	t.Run("small filtered scan matching nothing costs at least 1", func(t *testing.T) {
+		a := alertsWith(t, 5)
+		c := &client{}
+		req := httptest.NewRequest(http.MethodGet, "/alerts?state=firing", nil)
+		req = req.WithContext(withClient(req.Context(), c, "tester"))
+		rec := httptest.NewRecorder()
+		a.handleAlerts(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d", rec.Code)
+		}
+
+		c.mu.Lock()
+		spent := c.querySpent
+		c.mu.Unlock()
+		if spent != 1 {
+			t.Errorf("filtered empty scan of 5 rules cost %d, want 1", spent)
+		}
+	})
 }

@@ -594,3 +594,42 @@ func TestCollapsingSacrificesTheFastEndNotTheTail(t *testing.T) {
 			"the end that matters", p99)
 	}
 }
+
+func TestBucketValueExtremeIndicesStayFinite(t *testing.T) {
+	maxIdx := bucketIndex(math.MaxFloat64)
+	v := bucketValue(maxIdx)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		t.Fatalf("bucketValue(bucketIndex(MaxFloat64)=%d) = %v, want finite", maxIdx, v)
+	}
+	if !within(v, math.MaxFloat64) {
+		t.Errorf("bucketValue(%d) = %g, outside relAccuracy of MaxFloat64", maxIdx, v)
+	}
+
+	if got := bucketValue(math.MaxInt32); got != math.MaxFloat64 {
+		t.Errorf("bucketValue(MaxInt32) = %v, want MaxFloat64", got)
+	}
+	if got := bucketValue(math.MinInt32); math.IsNaN(got) || math.IsInf(got, 0) || got < 0 {
+		t.Errorf("bucketValue(MinInt32) = %v, want finite non-negative", got)
+	}
+}
+
+func TestHistAddIgnoresNonFiniteValues(t *testing.T) {
+	var h hist
+	h.add(math.NaN())
+	h.add(math.Inf(1))
+	h.add(math.Inf(-1))
+
+	if h.count != 0 || h.zeros != 0 || h.pos != nil || h.neg != nil {
+		t.Fatalf("non-finite adds mutated hist: %+v", h)
+	}
+
+	h.add(42)
+	h.add(math.NaN())
+	h.add(math.Inf(1))
+	if h.count != 1 {
+		t.Errorf("count = %d, want 1", h.count)
+	}
+	if got := h.quantile(0.5); !within(got, 42) {
+		t.Errorf("quantile(0.5) = %g, want ~42", got)
+	}
+}

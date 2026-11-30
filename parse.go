@@ -35,6 +35,11 @@ import (
 // other is "never".
 var errIncomplete = errors.New("incomplete JSON value")
 
+// errEventTooLarge means one JSON event outgrew maxBatchBody bytes. Held as
+// a sentinel so batch.go maps it to 413 Request Entity Too Large alongside
+// http.MaxBytesError.
+var errEventTooLarge = errors.New("single event exceeds the body limit")
+
 // parseEvent decodes one JSON object into ev and reports how many bytes it
 // consumed, including any leading whitespace.
 //
@@ -561,8 +566,11 @@ func coerceUTF8(b []byte) string {
 // strEscaped finishes a string that contains at least one escape, from the
 // backslash onwards.
 func (p *parser) strEscaped(start int) (string, error) {
-	buf := make([]byte, 0, len(p.b)-start)
-	buf = append(buf, p.b[start:p.i]...)
+	// Sized from a small stack array rather than len(p.b)-start: in a batch
+	// stream p.b can be up to maxBatchBody (1 MiB), so sizing from the
+	// remaining buffer would allocate megabytes for one short escaped name.
+	var stack [64]byte
+	buf := append(stack[:0], p.b[start:p.i]...)
 
 	for p.i < len(p.b) {
 		c := p.b[p.i]
@@ -866,11 +874,12 @@ const readBufSize = 16 << 10
 // reads a stream of values rather than lines. Going line-based would have
 // been simpler and would have silently narrowed what the server accepts.
 type eventReader struct {
-	src io.Reader
-	buf []byte
-	pos int   // start of the unconsumed bytes
-	end int   // end of the valid bytes
-	err error // sticky: the read that ended the stream, EOF or otherwise
+	src   io.Reader
+	buf   []byte
+	pos   int   // start of the unconsumed bytes
+	end   int   // end of the valid bytes
+	err   error // sticky: the read that ended the stream, EOF or otherwise
+	reads int   // count of underlying Read calls that delivered bytes
 
 	// The pooled array buf started as. Kept separately because growth
 	// replaces buf, and it is the original that goes back in the pool.
@@ -969,8 +978,12 @@ func (er *eventReader) nextName(ev *Event, name *[]byte) error {
 	}
 }
 
-func (er *eventReader) onlySpaceLeft() bool {
-	for _, c := range er.buf[er.pos:er.end] {
+// isJSONSpaceOnly reports whether b contains nothing but JSON whitespace
+// (space, tab, newline, carriage return). Unlike bytes.TrimSpace it rejects
+// vertical tab, form feed, and Unicode whitespace, matching RFC 8259 and
+// encoding/json.
+func isJSONSpaceOnly(b []byte) bool {
+	for _, c := range b {
 		switch c {
 		case ' ', '\t', '\n', '\r':
 		default:
@@ -978,6 +991,10 @@ func (er *eventReader) onlySpaceLeft() bool {
 		}
 	}
 	return true
+}
+
+func (er *eventReader) onlySpaceLeft() bool {
+	return isJSONSpaceOnly(er.buf[er.pos:er.end])
 }
 
 // fill makes room and reads more.
@@ -995,7 +1012,18 @@ func (er *eventReader) fill() error {
 		// the body cap, which MaxBytesReader is enforcing on the reader
 		// anyway - so this can only ever double a few times.
 		if len(er.buf) >= maxBatchBody {
-			return errors.New("single event exceeds the body limit")
+			// Probe one byte to tell an oversized event (more bytes exist ->
+			// 413) from a truncated event that ended right at maxBatchBody
+			// (EOF -> 400).
+			var probe [1]byte
+			n, err := er.src.Read(probe[:])
+			if n > 0 {
+				return errEventTooLarge
+			}
+			if err != nil {
+				er.err = err
+			}
+			return nil
 		}
 		grown := make([]byte, min(len(er.buf)*2, maxBatchBody))
 		copy(grown, er.buf[:er.end])
@@ -1003,6 +1031,9 @@ func (er *eventReader) fill() error {
 	}
 
 	n, err := er.src.Read(er.buf[er.end:])
+	if n > 0 {
+		er.reads++
+	}
 	er.end += n
 	if err != nil {
 		// Recorded rather than returned: the bytes just read may still hold

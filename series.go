@@ -13,7 +13,6 @@ package main
 // endpoint that stops throwing it away.
 
 import (
-	"encoding/json"
 	"net/http"
 	"slices"
 	"time"
@@ -114,6 +113,9 @@ func (s *Store) handleSeries(w http.ResponseWriter, r *http.Request) {
 	for _, name := range q.names {
 		buckets := s.seriesFor(name, cutoff)
 		if len(buckets) == 0 {
+			// An absent or empty-window metric still took a shard lock and
+			// map probe; charging 1 closes the zero-cost lookup flood.
+			computed++
 			continue // absent, exactly as /stats treats a metric with no live data
 		}
 		computed += len(buckets)
@@ -154,6 +156,5 @@ func (s *Store) handleSeries(w http.ResponseWriter, r *http.Request) {
 	// for a named /stats.
 	c.chargeQuery(now, queryCost(0, computed))
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	writeJSON(w, http.StatusOK, resp)
 }

@@ -50,9 +50,16 @@ func bucketIndex(magnitude float64) int32 {
 //
 // For a bucket covering (gamma^(i-1), gamma^i], choosing 2*gamma^i/(gamma+1)
 // puts the error at exactly (gamma-1)/(gamma+1) = relAccuracy at both edges,
-// which is the best any single representative can do.
+// which is the best any single representative can do. Rewritten as
+// gamma^(i-1)*(1+relAccuracy) so indices near float64's ceiling do not
+// overflow gamma^i to +Inf before scaling down, and clamped to MaxFloat64
+// for extreme bucket indices (e.g. from a crafted snapshot).
 func bucketValue(i int32) float64 {
-	return 2 * math.Pow(gamma, float64(i)) / (gamma + 1)
+	v := math.Pow(gamma, float64(i)-1) * (1 + relAccuracy)
+	if math.IsInf(v, 1) {
+		return math.MaxFloat64
+	}
+	return v
 }
 
 // hist is a sparse, mergeable distribution.
@@ -100,6 +107,9 @@ type hist struct {
 const maxHistBuckets = 1024
 
 func (h *hist) add(v float64) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
 	h.count++
 	switch {
 	case v >= minMagnitude:

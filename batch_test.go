@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -402,5 +403,112 @@ func TestBatchRouteIsWiredAndPostOnly(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(ingestJSON("cpu.load", 1))))
 	if rec.Code != http.StatusOK {
 		t.Errorf("POST /ingest still works: status = %d, want 200", rec.Code)
+	}
+}
+
+func TestBatchExactByteCapDistinguishes413From400And200(t *testing.T) {
+	ts := time.Now().UnixMilli()
+	prefix := fmt.Sprintf(`{"name":"cpu.load","value":1,"ts":%d,"pad":"`, ts)
+	suffix := `"}`
+
+	// Exact maxBatchBody valid event -> 200 OK.
+	exactValid := prefix + strings.Repeat("x", maxBatchBody-len(prefix)-len(suffix)) + suffix
+	rec, resp := postBatch(t, newStore(), exactValid)
+	if rec.Code != http.StatusOK || resp.Accepted != 1 {
+		t.Errorf("exact-cap valid: status=%d accepted=%d fatal=%q, want 200 and 1",
+			rec.Code, resp.Accepted, resp.Fatal)
+	}
+
+	// Exact maxBatchBody truncated event -> 400 Bad Request (malformed JSON).
+	exactTruncated := prefix + strings.Repeat("x", maxBatchBody-len(prefix))
+	rec, resp = postBatch(t, newStore(), exactTruncated)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("exact-cap truncated: status=%d, want 400 (fatal %q)", rec.Code, resp.Fatal)
+	}
+	if !strings.Contains(resp.Fatal, "malformed JSON") {
+		t.Errorf("exact-cap truncated: fatal=%q, want malformed JSON", resp.Fatal)
+	}
+
+	// Single event exceeding maxBatchBody by 1 byte -> 413 Request Entity Too Large.
+	overCap := exactTruncated + "x"
+	rec, resp = postBatch(t, newStore(), overCap)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("over-cap single event: status=%d, want 413 (fatal %q)", rec.Code, resp.Fatal)
+	}
+	if !strings.Contains(resp.Fatal, "body exceeded") {
+		t.Errorf("over-cap single event: fatal=%q, want body exceeded", resp.Fatal)
+	}
+
+	// Direct errEventTooLarge mapping in describeStreamFailure -> 413.
+	fatal, status := describeStreamFailure(errEventTooLarge, 0)
+	if status != http.StatusRequestEntityTooLarge || !strings.Contains(fatal, "body exceeded") {
+		t.Errorf("describeStreamFailure(errEventTooLarge) = (%q, %d), want 413 and 'body exceeded'", fatal, status)
+	}
+}
+
+func TestBatchRejectsExtremeValuePerEvent(t *testing.T) {
+	s := newStore()
+	ts := time.Now().UnixMilli()
+	body := fmt.Sprintf(`{"name":"cpu.load","value":1e308,"ts":%d}`+"\n"+
+		`{"name":"cpu.load","value":2.5,"ts":%d}`+"\n", ts, ts)
+
+	rec, resp := postBatch(t, s, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if resp.Accepted != 1 || resp.Rejected != 1 || len(resp.Errors) != 1 {
+		t.Fatalf("got %+v, want 1 accepted / 1 rejected", resp)
+	}
+	if resp.Errors[0].Retryable {
+		t.Error("extreme value rejection should not be retryable")
+	}
+	// /stats must still marshal cleanly.
+	stats := getStats(t, s, "?name=cpu.load")
+	if stats.Metrics["cpu.load"].Max != 2.5 {
+		t.Errorf("max = %v, want 2.5", stats.Metrics["cpu.load"].Max)
+	}
+}
+
+type slowChunkReader struct {
+	chunks []string
+	delay  time.Duration
+	idx    int
+}
+
+func (r *slowChunkReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.chunks) {
+		return 0, io.EOF
+	}
+	if r.idx > 0 && r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	n := copy(p, r.chunks[r.idx])
+	r.chunks[r.idx] = r.chunks[r.idx][n:]
+	if len(r.chunks[r.idx]) == 0 {
+		r.idx++
+	}
+	return n, nil
+}
+
+func TestBatchSlowStreamingRefreshesNowPerRead(t *testing.T) {
+	s := newStore()
+	t0 := time.Now()
+	// Event 2 is stamped 50ms past t0+bucketWidth (which would fail against
+	// t0), then delivered after a 200ms pause so it is well inside
+	// now+bucketWidth once handleIngestBatch refreshes now on the second read.
+	chunk1 := fmt.Sprintf(`{"name":"cpu.load","value":1,"ts":%d}`+"\n", t0.UnixMilli())
+	chunk2 := fmt.Sprintf(`{"name":"cpu.load","value":2,"ts":%d}`+"\n",
+		t0.Add(bucketWidth+50*time.Millisecond).UnixMilli())
+
+	body := &slowChunkReader{chunks: []string{chunk1, chunk2}, delay: 200 * time.Millisecond}
+	rec := httptest.NewRecorder()
+	s.handleIngestBatch(rec, httptest.NewRequest(http.MethodPost, "/ingest/batch", body))
+
+	var resp BatchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid JSON: %v (body %q)", err, rec.Body.String())
+	}
+	if rec.Code != http.StatusOK || resp.Accepted != 2 || resp.Rejected != 0 {
+		t.Errorf("slow stream: status=%d resp=%+v, want 200 with 2 accepted", rec.Code, resp)
 	}
 }

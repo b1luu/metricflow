@@ -367,3 +367,42 @@ func TestEverySeriesPointSitsOnTheGridTheResponseClaims(t *testing.T) {
 		}
 	}
 }
+
+func TestSeriesAbsentMetricsStillCost(t *testing.T) {
+	s := newStore()
+	now := time.Now()
+	recordAt(t, s, "present", 1, now)
+	recordAt(t, s, "present", 2, now.Add(-bucketWidth))
+
+	// Pure absent names: 3 names -> cost 3 (never 0).
+	c1 := &client{}
+	req := httptest.NewRequest(http.MethodGet, "/series?name=a&name=b&name=c", nil)
+	req = req.WithContext(withClient(req.Context(), c1, "tester"))
+	rec := httptest.NewRecorder()
+	s.handleSeries(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	c1.mu.Lock()
+	spent1 := c1.querySpent
+	c1.mu.Unlock()
+	if spent1 != 3 {
+		t.Errorf("3 absent series cost %d, want 3", spent1)
+	}
+
+	// Mix of present (2 buckets) + 2 absent -> cost 2 + 2 = 4.
+	c2 := &client{}
+	req = httptest.NewRequest(http.MethodGet, "/series?name=present&name=miss1&name=miss2", nil)
+	req = req.WithContext(withClient(req.Context(), c2, "tester"))
+	rec = httptest.NewRecorder()
+	s.handleSeries(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	c2.mu.Lock()
+	spent2 := c2.querySpent
+	c2.mu.Unlock()
+	if spent2 != 4 {
+		t.Errorf("1 present (2 buckets) + 2 absent cost %d, want 4", spent2)
+	}
+}

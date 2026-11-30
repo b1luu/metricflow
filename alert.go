@@ -7,10 +7,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -117,6 +117,10 @@ func (r Rule) Validate() error {
 	case OpGT, OpGTE, OpLT, OpLTE:
 	default:
 		return fmt.Errorf("rule %q: unknown op %q", r.Name, r.Op)
+	}
+
+	if math.IsNaN(r.Value) || math.IsInf(r.Value, 0) {
+		return fmt.Errorf("rule %q: value must be finite", r.Name)
 	}
 
 	// Beyond retention the buckets are already evicted, so the rule could
@@ -490,21 +494,34 @@ type alertsQuery struct {
 // reason §28 gives: a caller that cannot tell it got a partial answer will
 // act as though rules that exist do not.
 func (a *Alerter) SnapshotPage(q alertsQuery) (states []AlertState, matched int) {
-	all := a.Snapshot() // already sorted by rule name
+	states, matched, _ = a.snapshotPage(q)
+	return states, matched
+}
 
-	for _, st := range all {
+// snapshotPage filters under a.mu and sorts outside it so the lock is never
+// held across an O(n log n) sort, while also reporting how many states were
+// walked so handleAlerts can price filtered/empty scans honestly.
+func (a *Alerter) snapshotPage(q alertsQuery) (states []AlertState, matched, walked int) {
+	a.mu.Lock()
+	walked = len(a.states)
+	filtered := make([]AlertState, 0, min(walked, q.limit))
+	for _, st := range a.states {
 		if st.Rule <= q.after {
 			continue
 		}
 		if q.state != "" && st.State != q.state {
 			continue
 		}
-		matched++
-		if len(states) < q.limit {
-			states = append(states, st)
-		}
+		filtered = append(filtered, *st) // copy: callers must not hold our pointers
 	}
-	return states, matched
+	a.mu.Unlock()
+
+	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Rule < filtered[j].Rule })
+	matched = len(filtered)
+	if len(filtered) > q.limit {
+		filtered = filtered[:q.limit]
+	}
+	return filtered, matched, walked
 }
 
 // AlertsResponse is the JSON body of GET /alerts. An object rather than a
@@ -547,8 +564,8 @@ func (a *Alerter) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	states, matched := a.SnapshotPage(q)
-	c.chargeQuery(now, queryCost(0, len(states)))
+	states, matched, walked := a.snapshotPage(q)
+	c.chargeQuery(now, max(int64(1), queryCost(walked-len(states), len(states))))
 
 	// Non-nil so an empty rule set encodes as [] rather than null.
 	if states == nil {
@@ -563,8 +580,7 @@ func (a *Alerter) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		resp.Next = states[len(states)-1].Rule
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp) // see §17: nothing to do on failure
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // parseAlertsQuery reads ?limit= and ?after=.
