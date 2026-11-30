@@ -1173,3 +1173,284 @@ func TestANamedQueryIsNotChargedForAWalk(t *testing.T) {
 			"to be the difference", scanned, named)
 	}
 }
+
+func TestParseClientIDRejectsReservedNames(t *testing.T) {
+	cs := newClients()
+	h := cs.identify(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, raw := range []string{defaultClient, "  " + defaultClient + "  ", overflowClient, "  " + overflowClient + "  "} {
+		t.Run(raw, func(t *testing.T) {
+			if _, err := parseClientID(requestAs(raw)); err == nil || !strings.Contains(err.Error(), "reserved") {
+				t.Errorf("parseClientID(%q) err = %v, want reserved error", raw, err)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, requestAs(raw))
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("identify(%q): status = %d, want 400", raw, rec.Code)
+			}
+		})
+	}
+	if got := cs.tracked(); got != 0 {
+		t.Errorf("reserved rejections inserted %d entries into clients table", got)
+	}
+}
+
+func TestClientEpochsAreMonotonic(t *testing.T) {
+	now := time.Now().Truncate(queryEpoch)
+	later := now.Add(queryEpoch)
+
+	t.Run("query budget never rewinds", func(t *testing.T) {
+		c := &client{}
+		c.chargeQuery(later, maxQueryCostPerEpoch)
+		if c.allowQuery(later) {
+			t.Fatal("setup: budget in later epoch should be exhausted")
+		}
+		// A delayed request from the earlier epoch must not wipe the later epoch.
+		if c.allowQuery(now) {
+			t.Error("allowQuery with earlier epoch reset the newer epoch's spend")
+		}
+		c.chargeQuery(now, 10)
+		if c.allowQuery(later) {
+			t.Error("chargeQuery with earlier epoch wiped the newer epoch's spend")
+		}
+		c.mu.Lock()
+		gotEpoch, gotSpent := c.queryEpoch, c.querySpent
+		c.mu.Unlock()
+		if gotEpoch != later.Truncate(queryEpoch).Unix() {
+			t.Errorf("queryEpoch rewound to %d, want %d", gotEpoch, later.Truncate(queryEpoch).Unix())
+		}
+		if gotSpent != maxQueryCostPerEpoch+10 {
+			t.Errorf("querySpent = %d, want %d", gotSpent, maxQueryCostPerEpoch+10)
+		}
+	})
+
+	t.Run("name allowance never rewinds", func(t *testing.T) {
+		c := &client{}
+		for i := 0; i < maxNewNamesPerEpoch; i++ {
+			if !c.allowNewName(later) {
+				t.Fatalf("name %d of %d refused in later epoch", i+1, maxNewNamesPerEpoch)
+			}
+		}
+		if c.allowNewName(now) {
+			t.Error("allowNewName with earlier epoch reset the newer epoch's count")
+		}
+		if c.allowNewName(later) {
+			t.Error("subsequent allowNewName in later epoch was admitted after rewind attempt")
+		}
+	})
+}
+
+func TestClientsTableStrictlyBoundedAndProtectsAnonymous(t *testing.T) {
+	cs := newClients()
+
+	// Fresh anonymous lookup does not occupy a tracked slot in byID.
+	anon0 := cs.get(defaultClient)
+	if got := cs.tracked(); got != 0 {
+		t.Errorf("tracked = %d after anonymous lookup, want 0", got)
+	}
+
+	// Fill a fresh table BEFORE anonymous ever arrives: anonymous must still
+	// land on its dedicated bucket, never on overflow.
+	cs2 := newClients()
+	for i := 0; i < maxClients*2; i++ {
+		cs2.get(fmt.Sprintf("attacker-%05d", i))
+	}
+	if got := cs2.tracked(); got != maxClients {
+		t.Errorf("tracked = %d, want strictly %d", got, maxClients)
+	}
+	anon2 := cs2.get(defaultClient)
+	over2 := cs2.get("brand-new-overflow")
+	if anon2 == over2 {
+		t.Error("anonymous landed in overflow when table filled first")
+	}
+	if anon2 == anon0 {
+		t.Error("two distinct clients tables shared the same anonymous pointer")
+	}
+	if got := cs2.tracked(); got != maxClients {
+		t.Errorf("tracked = %d after anonymous + overflow lookups, want %d", got, maxClients)
+	}
+}
+
+func TestClientsIdleEvictionBoundariesAndThrottling(t *testing.T) {
+	t0 := time.Now().Truncate(time.Second)
+
+	t.Run("exact TTL boundary", func(t *testing.T) {
+		cs := newClients()
+		for i := 0; i < maxClients; i++ {
+			cs.getAt(fmt.Sprintf("c-%03d", i), t0)
+		}
+
+		// One nanosecond before TTL: nothing evicted, falls back to overflow,
+		// and nextEvict is scheduled for t0 + clientIdleTTL.
+		before := t0.Add(clientIdleTTL - time.Nanosecond)
+		if got := cs.getAt("late-before", before); got != &cs.overflow {
+			t.Error("evicted entries before clientIdleTTL elapsed")
+		}
+		if cs.tracked() != maxClients {
+			t.Errorf("tracked = %d before TTL, want %d", cs.tracked(), maxClients)
+		}
+		if !cs.nextEvict.Equal(t0.Add(clientIdleTTL)) {
+			t.Errorf("nextEvict = %v, want %v", cs.nextEvict, t0.Add(clientIdleTTL))
+		}
+
+		// Exactly at TTL: all idle entries evicted, new client gets its own slot.
+		atTTL := t0.Add(clientIdleTTL)
+		fresh := cs.getAt("late-at-ttl", atTTL)
+		if fresh == &cs.overflow {
+			t.Error("client at exact TTL boundary was sent to overflow instead of evicting idle entries")
+		}
+		if cs.tracked() != 1 {
+			t.Errorf("tracked = %d after eviction + insert, want 1", cs.tracked())
+		}
+		if !cs.nextEvict.IsZero() {
+			t.Errorf("nextEvict = %v after table dropped below cap, want zero", cs.nextEvict)
+		}
+	})
+
+	t.Run("active lastSeen refresh survives eviction", func(t *testing.T) {
+		cs := newClients()
+		for i := 0; i < maxClients; i++ {
+			cs.getAt(fmt.Sprintf("c-%03d", i), t0)
+		}
+		kept := cs.getAt("c-000", t0.Add(clientIdleTTL/2))
+
+		evicted := cs.evictIdle(t0.Add(clientIdleTTL))
+		if evicted != maxClients-1 {
+			t.Errorf("evicted = %d, want %d", evicted, maxClients-1)
+		}
+		if cs.getAt("c-000", t0.Add(clientIdleTTL)) != kept {
+			t.Error("recently active client was evicted")
+		}
+	})
+
+	t.Run("in-flight clients are not evicted and scans are throttled", func(t *testing.T) {
+		cs := newClients()
+		held := make([]*client, maxClients)
+		for i := 0; i < maxClients; i++ {
+			c := cs.getAt(fmt.Sprintf("busy-%03d", i), t0)
+			if !c.acquire() {
+				t.Fatalf("acquire failed for busy-%03d", i)
+			}
+			held[i] = c
+		}
+
+		// Well past TTL, all entries are still in-flight: none evicted,
+		// nextEvict throttled to now + 1s.
+		probeAt := t0.Add(clientIdleTTL + time.Minute)
+		if got := cs.getAt("overflow-1", probeAt); got != &cs.overflow {
+			t.Error("in-flight client was evicted")
+		}
+		if cs.tracked() != maxClients {
+			t.Errorf("tracked = %d, want %d", cs.tracked(), maxClients)
+		}
+		wantNext := probeAt.Add(time.Second)
+		if !cs.nextEvict.Equal(wantNext) {
+			t.Errorf("nextEvict = %v, want %v (1s throttle)", cs.nextEvict, wantNext)
+		}
+
+		// Release one slot; before nextEvict the scan is skipped so overflow
+		// stays cheap.
+		held[0].release()
+		if got := cs.getAt("overflow-2", probeAt.Add(500*time.Millisecond)); got != &cs.overflow {
+			t.Error("eviction ran before nextEvict throttle expired")
+		}
+
+		// Once nextEvict arrives, the released idle client is evicted and
+		// the new caller gets a dedicated slot.
+		if got := cs.getAt("admitted", wantNext); got == &cs.overflow {
+			t.Error("released idle client was not evicted once nextEvict arrived")
+		}
+		for i := 1; i < maxClients; i++ {
+			held[i].release()
+		}
+	})
+}
+
+func TestStatsZeroCostBypassesAreClosed(t *testing.T) {
+	t.Run("empty store scan costs 1", func(t *testing.T) {
+		s := newStore()
+		c := &client{}
+		rec := statsAs(t, s, c, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d", rec.Code)
+		}
+		c.mu.Lock()
+		spent := c.querySpent
+		c.mu.Unlock()
+		if spent != 1 {
+			t.Errorf("empty store scan cost %d, want 1", spent)
+		}
+	})
+
+	t.Run("named query for absent metrics charges per requested name", func(t *testing.T) {
+		s := newStore()
+		recordNow(s, "exists", 1)
+
+		c1 := &client{}
+		statsAs(t, s, c1, "?name=miss.1&name=miss.2&name=miss.3")
+		c1.mu.Lock()
+		spent1 := c1.querySpent
+		c1.mu.Unlock()
+		if spent1 != 3 {
+			t.Errorf("3 absent named lookups cost %d, want 3", spent1)
+		}
+
+		c2 := &client{}
+		statsAs(t, s, c2, "?name=exists&name=miss.1&name=miss.2")
+		c2.mu.Lock()
+		spent2 := c2.querySpent
+		c2.mu.Unlock()
+		if spent2 != 3 {
+			t.Errorf("1 present + 2 absent named lookups cost %d, want 3", spent2)
+		}
+	})
+}
+
+func TestWrongMethodGets405BeforeIdentifyAndLimiter(t *testing.T) {
+	s := newStore()
+	a, err := newAlerter(time.Now(), s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := newLimiter(0) // would 503 if reached
+	cs := newClients()
+	h := routes(s, a, l, cs)
+
+	cases := []struct {
+		wrongMethod string
+		path        string
+		wantAllow   string
+	}{
+		{http.MethodGet, "/ingest", http.MethodPost},
+		{http.MethodGet, "/ingest/batch", http.MethodPost},
+		{http.MethodPost, "/stats", http.MethodGet},
+		{http.MethodPost, "/series", http.MethodGet},
+		{http.MethodPost, "/alerts", http.MethodGet},
+	}
+
+	for i, c := range cases {
+		for _, id := range []string{fmt.Sprintf("rotator-%d", i), "bad id"} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(c.wrongMethod, c.path, nil)
+			req.Header.Set(clientHeader, id)
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s (X-Client-ID=%q): status = %d, want 405",
+					c.wrongMethod, c.path, id, rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != c.wantAllow {
+				t.Errorf("%s %s: Allow = %q, want %q", c.wrongMethod, c.path, got, c.wantAllow)
+			}
+		}
+	}
+
+	if got := cs.tracked(); got != 0 {
+		t.Errorf("wrong-method requests populated %d client entries, want 0", got)
+	}
+	if got := l.shedded(); got != 0 {
+		t.Errorf("wrong-method requests hit limiter (%d shedded), want 0", got)
+	}
+}
