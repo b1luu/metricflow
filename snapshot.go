@@ -79,6 +79,11 @@ const (
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
+// snapshotMode lets only the server's own user read a snapshot, because it
+// holds the shard key (§24). On Windows Go can only set the read-only
+// attribute, so there the directory's ACL decides who can read it.
+const snapshotMode = 0o600
+
 // snapshotInterval is how often the store is written out, and therefore how
 // much a crash costs: at most one interval of aggregates.
 //
@@ -574,6 +579,17 @@ func (sn *snapshotter) write(now time.Time) error {
 		}
 	}()
 
+	// Before the first byte, so the key is never in a file others can read.
+	// CreateTemp already asks for this mode; setting it here makes it a
+	// property of this code. If it cannot be set the write fails, rather
+	// than leaving the key somewhere it cannot be protected.
+	//
+	// Every write makes a new file, so one left with wider permissions is
+	// replaced rather than reused: the current file by the first write, and
+	// the previous one when the second write rotates.
+	if err := tmp.Chmod(snapshotMode); err != nil {
+		return fmt.Errorf("restricting the snapshot's permissions: %w", err)
+	}
 	if _, err := tmp.Write(data); err != nil {
 		return fmt.Errorf("writing the snapshot: %w", err)
 	}

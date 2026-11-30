@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1864,4 +1865,47 @@ func TestOtherSnapshotVersionsAreRefused(t *testing.T) {
 			t.Errorf("version %d: error = %v, want a version complaint", version, err)
 		}
 	}
+}
+
+// A snapshot holds the shard key, so only its owner may read it. Both files
+// start out readable by everyone, as if left by a copy or a restored backup:
+// two writes have to replace both, not inherit their permissions.
+func TestSnapshotFilesAreOnlyReadableByTheirOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits; the directory's ACL applies")
+	}
+
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	for _, p := range []string{path, path + ".prev"} {
+		if err := os.WriteFile(p, []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// WriteFile's mode is reduced by the umask; this is not.
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(p string) {
+		t.Helper()
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Errorf("%s has mode %o, want 600", filepath.Base(p), got)
+		}
+	}
+
+	sn := newSnapshotter(snapshotOf(t, "svc.metric"), path)
+	if err := sn.write(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check(path)
+
+	if err := sn.write(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check(path)
+	check(path + ".prev")
 }
