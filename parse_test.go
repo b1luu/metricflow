@@ -782,3 +782,91 @@ func BenchmarkEventReader(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*1000), "ns/event")
 }
+
+func TestStrEscapedAllocationIsBoundedByStringNotBuffer(t *testing.T) {
+	// Place a short escaped event at the front of a 1 MiB buffer: sizing
+	// strEscaped's scratch buffer from len(p.b)-start would allocate ~1 MiB
+	// per parse instead of staying on the 64-byte stack array.
+	prefix := `{"name":"a\nb","value":1,"ts":2}`
+	buf := make([]byte, maxBatchBody)
+	copy(buf, prefix)
+	for i := len(prefix); i < len(buf); i++ {
+		buf[i] = ' '
+	}
+
+	res := testing.Benchmark(func(b *testing.B) {
+		var (
+			ev   Event
+			name []byte
+		)
+		for i := 0; i < b.N; i++ {
+			if _, err := parseEventName(buf, &ev, &name); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	if got := res.AllocedBytesPerOp(); got > 1024 {
+		t.Errorf("strEscaped allocated %d B/op on a 1 MiB buffer, want <= 1024 B/op", got)
+	}
+
+	// Escaped string longer than the 64-byte stack buffer must spill cleanly
+	// and agree with encoding/json.
+	longEscaped := `{"name":"` + strings.Repeat(`a\n`, 40) + `\u0041","value":1,"ts":2}`
+	agree(t, longEscaped)
+}
+
+func TestEventReaderExactCapValidTruncatedAndOversized(t *testing.T) {
+	// Build a single valid event of exact length maxBatchBody.
+	prefix := `{"name":"big","value":1,"ts":2,"pad":"`
+	suffix := `"}`
+	padLen := maxBatchBody - len(prefix) - len(suffix)
+	exactValid := prefix + strings.Repeat("x", padLen) + suffix
+	if len(exactValid) != maxBatchBody {
+		t.Fatalf("setup: len = %d, want %d", len(exactValid), maxBatchBody)
+	}
+
+	got, err := drain(strings.NewReader(exactValid))
+	if err != io.EOF {
+		t.Fatalf("exact-cap valid event ended with %v, want io.EOF", err)
+	}
+	if len(got) != 1 || got[0].Name != "big" {
+		t.Fatalf("exact-cap valid event decoded %+v, want 1 event named big", got)
+	}
+
+	// Exact maxBatchBody bytes, truncated (no closing quote/brace): must be
+	// io.ErrUnexpectedEOF, NOT errEventTooLarge.
+	exactTruncated := prefix + strings.Repeat("x", maxBatchBody-len(prefix))
+	if len(exactTruncated) != maxBatchBody {
+		t.Fatalf("setup: len = %d, want %d", len(exactTruncated), maxBatchBody)
+	}
+	got, err = drain(strings.NewReader(exactTruncated))
+	if err != io.ErrUnexpectedEOF {
+		t.Fatalf("exact-cap truncated event ended with %v, want io.ErrUnexpectedEOF", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("exact-cap truncated event yielded %d events, want 0", len(got))
+	}
+
+	// One byte over maxBatchBody: must return errEventTooLarge.
+	overCap := exactTruncated + "x"
+	got, err = drain(strings.NewReader(overCap))
+	if !errors.Is(err, errEventTooLarge) {
+		t.Fatalf("over-cap event ended with %v, want errEventTooLarge", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("over-cap event yielded %d events, want 0", len(got))
+	}
+}
+
+func TestIsJSONSpaceOnly(t *testing.T) {
+	for _, ok := range []string{"", " ", "\t", "\n", "\r", " \t\r\n"} {
+		if !isJSONSpaceOnly([]byte(ok)) {
+			t.Errorf("isJSONSpaceOnly(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"\v", "\f", "\u00a0", "\u2000", "\ufeff", "x", " \v "} {
+		if isJSONSpaceOnly([]byte(bad)) {
+			t.Errorf("isJSONSpaceOnly(%q) = true, want false", bad)
+		}
+	}
+}
