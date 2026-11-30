@@ -98,13 +98,14 @@ func TestSweepCoversEveryShard(t *testing.T) {
 	const metrics = 500
 
 	s := newStore()
+	s.key = testShardKey // fixed, so these names always cover every shard
 	now := time.Now()
 	old := now.Add(-window - time.Minute)
 
 	spread := map[int]bool{}
 	for i := 0; i < metrics; i++ {
 		name := fmt.Sprintf("idle.metric.%d", i)
-		spread[shardIndex(name)] = true
+		spread[shardIndex(s.key, name)] = true
 		s.record(old, Event{Name: name, Value: 1, TS: old.UnixMilli()})
 	}
 	if len(spread) != shardCount {
@@ -166,10 +167,10 @@ func TestSweepLoopReclaimsThenStopsOnCancel(t *testing.T) {
 
 // --- the cardinality cap ---
 
-// namesForShard returns n distinct metric names that all hash to one shard,
+// namesForShard returns n distinct metric names that all hash to one shard of s,
 // so a test can fill a single shard's budget without creating
 // shardCount * maxMetricsPerShard metrics to do it.
-func namesForShard(t *testing.T, shard, n int) []string {
+func namesForShard(t *testing.T, s *Store, shard, n int) []string {
 	t.Helper()
 
 	names := make([]string, 0, n)
@@ -178,7 +179,7 @@ func namesForShard(t *testing.T, shard, n int) []string {
 			t.Fatalf("only found %d of %d names hashing to shard %d", len(names), n, shard)
 		}
 		name := fmt.Sprintf("card.%d", i)
-		if shardIndex(name) == shard {
+		if shardIndex(s.key, name) == shard {
 			names = append(names, name)
 		}
 	}
@@ -192,7 +193,7 @@ func TestRecordRefusesNewMetricsPastTheShardCap(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, maxMetricsPerShard+1)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+1)
 
 	for i, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
@@ -266,7 +267,7 @@ func TestRecordEnforcesAConfiguredCap(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, 3)
+	names := namesForShard(t, s, 0, 3)
 	for _, name := range names[:2] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatalf("%s was refused under a cap of 2: %v", name, err)
@@ -291,16 +292,17 @@ func TestRecordEnforcesAConfiguredCap(t *testing.T) {
 func TestLoadRespectsAConfiguredCap(t *testing.T) {
 	now := time.Now()
 
+	s := newStore()
+	s.maxPerShard = 2
+
 	var metrics []snapshotMetric
-	for _, name := range namesForShard(t, 0, 5) {
+	for _, name := range namesForShard(t, s, 0, 5) {
 		metrics = append(metrics, snapshotMetric{
 			name:    name,
 			buckets: map[int64]*Agg{bucketAt(0): {Count: 1, Sum: 1, Min: 1, Max: 1}},
 		})
 	}
 
-	s := newStore()
-	s.maxPerShard = 2
 	loaded, dropped, _ := s.load(metrics, now)
 
 	if loaded != 2 || dropped != 3 {
@@ -339,7 +341,7 @@ func TestAFullShardStillAcceptsItsExistingMetrics(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, maxMetricsPerShard+1)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+1)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)
@@ -369,7 +371,7 @@ func TestAFullShardDoesNotAffectTheOthers(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	for _, name := range namesForShard(t, 0, maxMetricsPerShard) {
+	for _, name := range namesForShard(t, s, 0, maxMetricsPerShard) {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)
 		}
@@ -377,7 +379,7 @@ func TestAFullShardDoesNotAffectTheOthers(t *testing.T) {
 
 	// A name on any other shard is still perfectly welcome.
 	for shard := 1; shard < shardCount; shard++ {
-		name := namesForShard(t, shard, 1)[0]
+		name := namesForShard(t, s, shard, 1)[0]
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Errorf("shard %d refused a new metric while only shard 0 is full: %v", shard, err)
 		}
@@ -392,7 +394,7 @@ func TestSweepingAFullShardFreesItsSlots(t *testing.T) {
 
 	// Written a full window ago, so a sweep at `now` reclaims them.
 	old := now.Add(-window - time.Minute)
-	names := namesForShard(t, 0, maxMetricsPerShard+1)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+1)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(old, Event{Name: name, Value: 1, TS: old.UnixMilli()}); err != nil {
 			t.Fatal(err)
@@ -442,7 +444,7 @@ func TestIngestReportsCardinalityAs429(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, maxMetricsPerShard+1)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+1)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)
@@ -476,7 +478,7 @@ func TestBatchMarksCardinalityRejectsRetryable(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, maxMetricsPerShard+2)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+2)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)
@@ -516,7 +518,7 @@ func TestBatchRejectedOnlyForCardinalityIs429(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, maxMetricsPerShard+3)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+3)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)
@@ -552,7 +554,7 @@ func TestBatchWithAnyPermanentRejectIs400(t *testing.T) {
 	now := time.Now()
 	ts := now.UnixMilli()
 
-	names := namesForShard(t, 0, maxMetricsPerShard+2)
+	names := namesForShard(t, s, 0, maxMetricsPerShard+2)
 	for _, name := range names[:maxMetricsPerShard] {
 		if err := s.record(now, Event{Name: name, Value: 1, TS: ts}); err != nil {
 			t.Fatal(err)

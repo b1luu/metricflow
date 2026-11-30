@@ -78,6 +78,15 @@ type shard struct {
 // takes exactly one lock and writes to different metrics don't queue behind
 // each other - which is the ceiling §5 measured.
 type Store struct {
+	// key decides which shard each name lands on (§24). It may only change
+	// while the store is empty and not yet shared: changing it later would
+	// strand every metric already held on a shard nobody looks in.
+	//
+	// First, away from counts. Every ingest reads the key and updates
+	// counts, so sharing a cache line would make every read of the key wait
+	// on another core's write.
+	key shardKey
+
 	shards [shardCount]shard
 
 	// counts is the server's own telemetry (§31). It lives on the Store
@@ -106,9 +115,10 @@ func (s *Store) perShardCap() int {
 	return s.maxPerShard
 }
 
-// newStore returns a ready-to-use Store with every shard's map initialized.
+// newStore returns a ready-to-use Store with every shard's map initialized
+// and its own random shard key.
 func newStore() *Store {
-	s := &Store{}
+	s := &Store{key: newShardKey()}
 	for i := range s.shards {
 		s.shards[i].aggs = make(map[string]map[int64]*Agg)
 	}
@@ -118,7 +128,7 @@ func newStore() *Store {
 // shardFor returns the shard owning a metric. Callers lock it themselves:
 // the lock scope belongs to the operation, not to the lookup.
 func (s *Store) shardFor(metric string) *shard {
-	return &s.shards[shardIndex(metric)]
+	return &s.shards[shardIndex(s.key, metric)]
 }
 
 // shardForBytes is shardFor for a name the ingest path still holds as bytes.
@@ -126,7 +136,7 @@ func (s *Store) shardFor(metric string) *shard {
 // allow type parameters on methods - the logic that must agree lives in
 // shardIndex, which is generic, so there is nothing here to diverge.
 func (s *Store) shardForBytes(metric []byte) *shard {
-	return &s.shards[shardIndex(metric)]
+	return &s.shards[shardIndex(s.key, metric)]
 }
 
 const (

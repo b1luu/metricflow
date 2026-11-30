@@ -433,7 +433,7 @@ func BenchmarkRecordRefusedByCap(b *testing.B) {
 	var overflow string
 	for i := 0; len(full) <= maxMetricsPerShard; i++ {
 		name := fmt.Sprintf("card.%d", i)
-		if shardIndex(name) != 0 {
+		if shardIndex(s.key, name) != 0 {
 			continue
 		}
 		if len(full) == maxMetricsPerShard {

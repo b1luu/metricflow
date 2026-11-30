@@ -283,15 +283,15 @@ func TestAnEntirelyStaleSnapshotLoadsNothing(t *testing.T) {
 func TestLoadRespectsTheCardinalityCap(t *testing.T) {
 	now := time.Now()
 
+	s := newStore()
 	metrics := make([]snapshotMetric, 0, maxMetricsPerShard+50)
-	for _, name := range namesForShard(t, 0, maxMetricsPerShard+50) {
+	for _, name := range namesForShard(t, s, 0, maxMetricsPerShard+50) {
 		metrics = append(metrics, snapshotMetric{
 			name:    name,
 			buckets: map[int64]*Agg{bucketAt(0): {Count: 1, Sum: 1, Min: 1, Max: 1}},
 		})
 	}
 
-	s := newStore()
 	loaded, dropped, _ := s.load(metrics, now)
 
 	if loaded != maxMetricsPerShard {
