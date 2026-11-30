@@ -140,3 +140,28 @@ func TestShardStateFitsInACacheLine(t *testing.T) {
 		t.Errorf("sizeof(shardState) = %d, exceeds a %d-byte cache line", got, cacheLine)
 	}
 }
+
+var shardBenchSink int
+
+func BenchmarkShardIndex(b *testing.B) {
+	name := "svc.checkout.latency_ms"
+	nameBytes := []byte(name)
+
+	b.Run("string", func(b *testing.B) {
+		b.ReportAllocs()
+		var idx int
+		for i := 0; i < b.N; i++ {
+			idx = shardIndex(name)
+		}
+		shardBenchSink = idx
+	})
+
+	b.Run("bytes", func(b *testing.B) {
+		b.ReportAllocs()
+		var idx int
+		for i := 0; i < b.N; i++ {
+			idx = shardIndex(nameBytes)
+		}
+		shardBenchSink = idx
+	})
+}
