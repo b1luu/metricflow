@@ -10,7 +10,6 @@ package main
 // Batching moves it back.
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -98,12 +97,12 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 	events := newEventReader(r.Body)
 	defer events.release()
 
-	// One clock read for the whole batch, matching /ingest's single read
-	// per request. Every event is judged against the same now, so a batch
-	// can't have its first and last events disagree about where the window
-	// edge is. A full batch takes on the order of a millisecond, which is
-	// nothing against a 60 s window.
-	now := time.Now()
+	// Refresh now only when the reader actually pulls new bytes from the
+	// stream: a fast batch still pays one clock read per buffer fill rather
+	// than per event, while a slow-streaming batch validates later chunks
+	// against the time they arrived instead of rejecting fresh timestamps
+	// as future against the request-start clock.
+	var now time.Time
 	c, _ := clientFrom(r.Context())
 
 	// Non-nil so an all-rejected batch encodes "errors":[] rather than
@@ -117,6 +116,7 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 			ev   Event
 			name []byte
 		)
+		prevReads := events.reads
 		err := events.nextName(&ev, &name)
 		if errors.Is(err, io.EOF) {
 			break // clean end of the batch
@@ -124,6 +124,9 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			resp.Fatal, status = describeStreamFailure(err, index)
 			break
+		}
+		if events.reads != prevReads {
+			now = time.Now()
 		}
 
 		// Checked after the decode, not before it. Reaching index ==
@@ -185,11 +188,7 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 	s.counts.addAccepted(resp.Accepted)
 	s.counts.addRejected(resp.Rejected)
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	// Nothing useful to do if this fails: the client hung up mid-read, and
-	// the events are already recorded either way.
-	_ = json.NewEncoder(w).Encode(resp)
+	writeJSON(w, status, resp)
 }
 
 // describeStreamFailure turns a decode error into the Fatal message and the
@@ -203,7 +202,7 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 // break stay applied, which is why the response still carries its counts.
 func describeStreamFailure(err error, index int) (string, int) {
 	var tooBig *http.MaxBytesError
-	if errors.As(err, &tooBig) {
+	if errors.As(err, &tooBig) || errors.Is(err, errEventTooLarge) {
 		return fmt.Sprintf("body exceeded %d bytes at event %d; "+
 			"everything before this point was applied", maxBatchBody, index), http.StatusRequestEntityTooLarge
 	}
