@@ -53,6 +53,15 @@ func shardKeyFromBytes(b [shardKeySize]byte) shardKey {
 	}
 }
 
+// bytes is the key as a snapshot stores it. The result is secret: it must
+// not be logged or put in an error.
+func (k shardKey) bytes() [shardKeySize]byte {
+	var b [shardKeySize]byte
+	binary.LittleEndian.PutUint64(b[:8], k.k0)
+	binary.LittleEndian.PutUint64(b[8:], k.k1)
+	return b
+}
+
 // shardIndex maps a metric name to its shard under key. The same name and
 // key always resolve to the same shard, or a metric's buckets would scatter
 // and no single lock would cover them.

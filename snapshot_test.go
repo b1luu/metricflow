@@ -82,11 +82,11 @@ func TestSnapshotRoundTripsAStore(t *testing.T) {
 	before := storeDump(s)
 	data := s.snapshot(now)
 
-	metrics, written, err := decodeSnapshot(data)
+	metrics, hdr, err := decodeSnapshot(data)
 	if err != nil {
 		t.Fatalf("decoding what we just encoded: %v", err)
 	}
-	if got := written.UnixMilli(); got != now.UnixMilli() {
+	if got := hdr.written.UnixMilli(); got != now.UnixMilli() {
 		t.Errorf("written-at = %d, want %d", got, now.UnixMilli())
 	}
 	if len(metrics) != len(before) {
@@ -369,9 +369,9 @@ func TestAbsurdLengthsAreRefusedRatherThanAllocated(t *testing.T) {
 	recordNow(s, "svc.metric", 1)
 	good := s.snapshot(now)
 
-	// The metric count sits after the magic, the timestamp and the bucket
-	// grid (§42).
-	countAt := len(snapMagic) + 8 + 4
+	// The metric count sits after the magic, the timestamp, the bucket
+	// grid (§42) and the shard key (§24).
+	countAt := keyAt() + shardKeySize
 
 	for _, claim := range []uint32{1 << 20, 1 << 28, math.MaxUint32} {
 		bad := append([]byte(nil), good...)
@@ -1489,14 +1489,14 @@ func TestABucketKeyOffTheGridIsRefused(t *testing.T) {
 	// Find the key and nudge it off the grid. It is the first 8 bytes of
 	// the single metric's single bucket, after the header, the name and
 	// the bucket count.
-	keyAt := len(snapMagic) + 8 + 4 + 4 + 2 + len("svc.metric") + 4
-	key := int64(binary.LittleEndian.Uint64(good[keyAt:]))
+	bucketKeyAt := keyAt() + shardKeySize + 4 + 2 + len("svc.metric") + 4
+	key := int64(binary.LittleEndian.Uint64(good[bucketKeyAt:]))
 	if key%int64(bucketWidth/time.Second) != 0 {
 		t.Fatalf("setup: located %d, which is not a bucket key", key)
 	}
 
 	bad := append([]byte(nil), good...)
-	binary.LittleEndian.PutUint64(bad[keyAt:], uint64(key+1))
+	binary.LittleEndian.PutUint64(bad[bucketKeyAt:], uint64(key+1))
 	bad = rechecksum(bad)
 
 	_, _, err := decodeSnapshot(bad)
@@ -1559,14 +1559,14 @@ func TestDecodeSnapshotRejectsNonFiniteFloats(t *testing.T) {
 
 	// Layout after header, metric name, and bucket count:
 	// key (8) | count (8) | sum (8) | min (8) | max (8)
-	keyAt := len(snapMagic) + 8 + 4 + 4 + 2 + len("svc.metric") + 4
+	bucketKeyAt := keyAt() + shardKeySize + 4 + 2 + len("svc.metric") + 4
 	fields := []struct {
 		name   string
 		offset int
 	}{
-		{"sum", keyAt + 16},
-		{"min", keyAt + 24},
-		{"max", keyAt + 32},
+		{"sum", bucketKeyAt + 16},
+		{"min", bucketKeyAt + 24},
+		{"max", bucketKeyAt + 32},
 	}
 	badVals := []struct {
 		name string
@@ -1592,6 +1592,276 @@ func TestDecodeSnapshotRejectsNonFiniteFloats(t *testing.T) {
 					t.Errorf("error = %q, want 'non-finite float'", err)
 				}
 			})
+		}
+	}
+}
+
+// --- the shard key (§24) ---
+
+// keyAt is where the shard key sits in a v3 header: after the bucket grid.
+func keyAt() int { return gridAt() + 4 }
+
+// otherShardKey is any fixed key that is not testShardKey.
+var otherShardKey = shardKey{k0: 0x1111111111111111, k1: 0x2222222222222222}
+
+func TestSnapshotCarriesTheShardKey(t *testing.T) {
+	s := newStore()
+	s.key = testShardKey
+	recordNow(s, "svc.metric", 1)
+	blob := s.snapshot(time.Now())
+
+	// The bytes themselves, not just a round trip: reading and writing in
+	// the same wrong order would cancel out.
+	for i := 0; i < shardKeySize; i++ {
+		if got := blob[keyAt()+i]; got != byte(i) {
+			t.Fatalf("key byte %d in the file = %#x, want %#x", i, got, i)
+		}
+	}
+
+	_, hdr, err := decodeSnapshot(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.key != testShardKey {
+		t.Error("the decoded key is not the one that was written")
+	}
+}
+
+func TestAnAllZeroShardKeyIsRefused(t *testing.T) {
+	s := newStore()
+	recordNow(s, "svc.metric", 1)
+	bad := s.snapshot(time.Now())
+	clear(bad[keyAt() : keyAt()+shardKeySize])
+
+	_, _, err := decodeSnapshot(rechecksum(bad))
+	if err == nil || !strings.Contains(err.Error(), "shard key") {
+		t.Errorf("error = %v, want a complaint about the shard key", err)
+	}
+}
+
+// The checksum has to cover the key. A damaged one would still look like a
+// key, and would move every name.
+func TestADamagedShardKeyIsRefusedAndNotAdopted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	now := time.Now()
+
+	s := newStore()
+	recordNow(s, "svc.metric", 1)
+	bad := s.snapshot(now)
+	bad[keyAt()] ^= 0x01
+	if err := os.WriteFile(path, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := newStore()
+	before := restored.key
+	res := newSnapshotter(restored, path).restore(now)
+	if res.from != "" || len(res.problems) != 1 {
+		t.Errorf("from = %q, problems = %v; want the file refused", res.from, res.problems)
+	}
+	if restored.key != before {
+		t.Error("the store's key changed although no file was loaded")
+	}
+}
+
+// The two generations can hold different keys, such as after a start that
+// found nothing usable. The key has to come from the file that was loaded.
+func TestFallbackAdoptsThePreviousGenerationsKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	now := time.Now()
+
+	older := snapshotOf(t, "older.metric")
+	newer := snapshotOf(t, "newer.metric")
+	if older.key == newer.key {
+		t.Fatal("setup: the two generations share a key")
+	}
+	if err := os.WriteFile(path+".prev", older.snapshot(now), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// With both intact, the current file's key is used.
+	if err := os.WriteFile(path, newer.snapshot(now), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRestore(t, path, now); got.key != newer.key {
+		t.Error("the current file was loaded without its key")
+	}
+
+	// A resealed file with its last metric cut short gets past the checksum
+	// and has a readable key, but must still not be the one that is used.
+	body := newer.snapshot(now)
+	body = body[:len(body)-5]
+	cut := binary.LittleEndian.AppendUint32(body, crc32.Checksum(body, crcTable))
+	if err := os.WriteFile(path, cut, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := newStore()
+	res := newSnapshotter(restored, path).restore(now)
+	if res.from != path+".prev" {
+		t.Fatalf("restored from %q, want the previous generation", res.from)
+	}
+	if restored.key != older.key {
+		t.Error("the previous generation was loaded without its own key")
+	}
+	if _, ok := mergeAll(restored, "older.metric"); !ok {
+		t.Error("the restored metric cannot be found under the adopted key")
+	}
+}
+
+// Changing the key under existing metrics would hide them, so it is refused
+// and the store is left exactly as it was.
+func TestTheShardKeyCannotChangeOnceMetricsExist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	now := time.Now()
+	if err := newSnapshotter(snapshotOf(t, "saved.metric"), path).write(now); err != nil {
+		t.Fatal(err)
+	}
+
+	s := snapshotOf(t, "existing.metric")
+	before := s.key
+	res := newSnapshotter(s, path).restore(now)
+	if res.from != "" || len(res.problems) != 1 {
+		t.Errorf("from = %q, problems = %v; want the restore refused", res.from, res.problems)
+	}
+	if s.key != before {
+		t.Error("the key changed under a store that already held metrics")
+	}
+	if _, ok := mergeAll(s, "existing.metric"); !ok {
+		t.Error("the existing metric can no longer be found")
+	}
+}
+
+// --- v2 files, which have no key ---
+
+// v2Written is when testdata/snapshot-v2.bin was written.
+var v2Written = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// readV2 returns a real v2 file, written by the code on main at f10046c (the
+// last version to write v2) rather than by this encoder. A fixture built
+// here would share any mistake the decoder makes about the old layout.
+func readV2(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "snapshot-v2.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b[:len(snapMagicV2)]) != snapMagicV2 {
+		t.Fatal("setup: the fixture is not a v2 snapshot")
+	}
+	return b
+}
+
+// Upgrading keeps the window: the old file is read, the store keeps its own
+// new key, and the next write saves that key as v3.
+func TestAV2SnapshotIsRestoredThenSavedAsV3(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	if err := os.WriteFile(path, readV2(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newStore()
+	key := s.key
+	sn := newSnapshotter(s, path)
+	res := sn.restore(v2Written)
+	if res.from != path || len(res.problems) != 0 {
+		t.Fatalf("from = %q, problems = %v; want the v2 file loaded", res.from, res.problems)
+	}
+	if s.key != key || s.key == (shardKey{}) {
+		t.Error("restoring a v2 file changed the store's key")
+	}
+
+	// The same events the fixture was made from.
+	want := newStore()
+	for _, ev := range []Event{
+		{Name: "svc.latency_ms", Value: 12.5}, {Name: "svc.latency_ms", Value: 40},
+		{Name: "svc.latency_ms", Value: 900},
+		{Name: "svc.delta", Value: -3}, {Name: "svc.delta", Value: 0}, {Name: "svc.delta", Value: 7},
+		{Name: "svc.errors", Value: 1},
+	} {
+		ev.TS = v2Written.UnixMilli()
+		if err := want.record(v2Written, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sameStore(t, "after the v2 restore", s, want)
+
+	if err := sn.write(v2Written); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data[:len(snapMagic)]) != snapMagic {
+		t.Error("the file was not rewritten as v3")
+	}
+	again := mustRestore(t, path, v2Written)
+	if again.key != key {
+		t.Error("the key was not saved by the first v3 write")
+	}
+	sameStore(t, "after the v3 restore", again, want)
+}
+
+// sameStore checks that two stores hold exactly the same metrics.
+func sameStore(t *testing.T, when string, got, want *Store) {
+	t.Helper()
+	g, w := storeDump(got), storeDump(want)
+	if len(g) != len(w) {
+		t.Errorf("%s: %d metrics, want %d", when, len(g), len(w))
+	}
+	for name, series := range w {
+		if len(g[name]) != len(series) {
+			t.Errorf("%s: %s has %d buckets, want %d", when, name, len(g[name]), len(series))
+			continue
+		}
+		for key, a := range series {
+			b, ok := g[name][key]
+			if !ok {
+				t.Errorf("%s: %s bucket %d was lost", when, name, key)
+				continue
+			}
+			sameAgg(t, fmt.Sprintf("%s: %s bucket %d", when, name, key), b, a)
+		}
+	}
+}
+
+// Reading the old layout must not mean reading it less carefully.
+func TestADamagedV2SnapshotIsRefused(t *testing.T) {
+	good := readV2(t)
+	if _, hdr, err := decodeSnapshot(good); err != nil || hdr.key != (shardKey{}) {
+		t.Fatalf("the v2 fixture: err = %v, has a key = %v", err, hdr.key != (shardKey{}))
+	}
+
+	for i := range good {
+		bad := append([]byte(nil), good...)
+		bad[i] ^= 0x01
+		if _, _, err := decodeSnapshot(bad); err == nil {
+			t.Fatalf("a v2 snapshot with byte %d flipped was accepted", i)
+		}
+	}
+	for n := 0; n < len(good)-4; n++ {
+		bad := append([]byte(nil), good[:n]...)
+		bad = binary.LittleEndian.AppendUint32(bad, crc32.Checksum(bad, crcTable))
+		if _, _, err := decodeSnapshot(bad); err == nil {
+			t.Fatalf("a v2 snapshot cut to %d bytes and re-checksummed was accepted", n)
+		}
+	}
+}
+
+// Only v2 and v3 are read. \x01 has no grid, and a later version may use the
+// key with a different hash.
+func TestOtherSnapshotVersionsAreRefused(t *testing.T) {
+	s := newStore()
+	recordNow(s, "svc.metric", 1)
+	good := s.snapshot(time.Now())
+
+	for _, version := range []byte{0, 1, 4} {
+		bad := append([]byte(nil), good...)
+		bad[len(snapMagic)-1] = version
+		_, _, err := decodeSnapshot(rechecksum(bad))
+		if err == nil || !strings.Contains(err.Error(), "different version") {
+			t.Errorf("version %d: error = %v, want a version complaint", version, err)
 		}
 	}
 }

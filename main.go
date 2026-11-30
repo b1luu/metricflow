@@ -125,6 +125,22 @@ func newStore() *Store {
 	return s
 }
 
+// adoptKey replaces the store's shard key with one saved in a snapshot, so
+// names land on the shards they were on before the restart.
+//
+// Refused unless the store is empty, because a metric already held would be
+// stranded on its old shard. Must be called before the store is shared: the
+// key is read without a lock on every ingest.
+func (s *Store) adoptKey(key shardKey) error {
+	for i := range s.shards {
+		if len(s.shards[i].aggs) != 0 {
+			return errors.New("the shard key cannot change once the store holds metrics")
+		}
+	}
+	s.key = key
+	return nil
+}
+
 // shardFor returns the shard owning a metric. Callers lock it themselves:
 // the lock scope belongs to the operation, not to the lookup.
 func (s *Store) shardFor(metric string) *shard {
