@@ -1476,12 +1476,12 @@ every ingest would touch it — precisely the single point of contention §24
 spent a slice removing. A per-shard check costs nothing: the shard lock is
 already held and the count is a `len()` on a map already in hand.
 
-What that gives up is exactness. FNV spreads names evenly, so a realistic
-workload fills shards at about the same rate, but an adversary who searches
-for names landing on one shard can exhaust that shard's budget while the rest
-sit empty. That turns out to be the *better* failure: the blast radius is one
-shard and the other 31 are untouched, where a global cap would have let the
-same attacker lock out every metric in the store.
+What that gives up is exactness. Seeded `hash/maphash` (§24) spreads names
+evenly so a realistic workload fills shards at about the same rate and prevents
+an adversary from pre-computing colliding names; even if one shard fills first,
+that is the *better* failure: the blast radius is one shard and the other 31
+are untouched, where a global cap would have let one flood lock out every
+metric in the store.
 
 **The check is only on the new-name path,** so an event for a metric that
 already exists never even reads the count. That is both a performance
@@ -2915,14 +2915,13 @@ microbenchmark put the name allocation at 17–32 ns, which predicted ~11%. The
 gap is that some of those conversions were already being stack-allocated. The
 sixteen-fold drop in garbage is the result worth having, not the nanoseconds.
 
-**Nothing is hashed or validated twice.** `fnv32` and `reserved` are generic
-over `string` and `[]byte`, because `len` and indexing work identically on
-both — so the two representations cannot drift into disagreeing about which
-shard a metric lives in, or about what counts as reserved. `validateEvent` is
-a wrapper over `validateEventName`; `recordFor` and `admitFor` are wrappers
-over the bytes forms. `shardFor` needed two one-line methods, because Go
-forbids type parameters on methods, but the logic they share lives in the
-generic `shardIndex`.
+**Nothing is hashed or validated twice.** `shardIndex` and `reserved` are
+generic over `string` and `[]byte`, so the two representations cannot drift
+into disagreeing about which shard a metric lives in, or about what counts as
+reserved. `validateEvent` is a wrapper over `validateEventName`; `recordFor`
+and `admitFor` are wrappers over the bytes forms. `shardFor` needed two
+one-line methods, because Go forbids type parameters on methods, but the logic
+they share lives in the generic `shardIndex`.
 
 **The risk is aliasing.** The bytes point into the batch reader's pooled
 buffer (§30). If the store kept that slice rather than copying it, the next

@@ -63,7 +63,7 @@ func TestShardIndexSpreadsSimilarNames(t *testing.T) {
 }
 
 // Realistic metric names share long prefixes, which is the other way a hash
-// can collapse. FNV-1a mixes every byte, so the suffix still matters.
+// can collapse. hash/maphash mixes every byte, so the suffix still matters.
 func TestShardIndexSpreadsSharedPrefixes(t *testing.T) {
 	names := []string{
 		"service.api.request.latency_ms",

@@ -39,13 +39,12 @@ const (
 	// removing. A per-shard check costs nothing: the shard lock is already
 	// held, and the count is a len() on a map already in hand.
 	//
-	// What it gives up: the limit is only approximately global. FNV spreads
-	// names evenly, so a realistic workload fills the shards at about the
-	// same rate - but an adversary who searches for names landing on one
-	// shard can exhaust that shard's budget while the rest sit empty. That
-	// turns out to be the better failure: the blast radius is one shard, and
-	// metrics on the other 31 are untouched. A global cap would have let the
-	// same attacker lock out every metric in the store.
+	// What it gives up: the limit is only approximately global. Seeded
+	// hash/maphash (§24) spreads names evenly so a realistic workload fills
+	// the shards at about the same rate and prevents pre-computing colliding
+	// names; even if one shard fills first, the blast radius is that single
+	// shard and metrics on the other 31 are untouched. A global cap would
+	// have let one flood lock out every metric in the store.
 	maxMetricsPerShard = 1024
 
 	// maxMetricNameLen bounds one name, which is the other half of bounding
