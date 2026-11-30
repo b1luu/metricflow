@@ -112,12 +112,48 @@ func TestShardIndexSpreadsCaseFlippedNames(t *testing.T) {
 	}
 }
 
+// The ingest hot path passes metric names as []byte from the read buffer,
+// while query and alert paths pass string. Both forms must resolve to the
+// exact same shard for equal bytes, or writes and reads would look in
+// different shards.
+func TestShardIndexStringAndBytesAgree(t *testing.T) {
+	names := []string{
+		"",
+		"a",
+		"A",
+		"cpu.load",
+		"CPU.LOAD",
+		"svc.checkout.latency_ms",
+		"metric.with.dots.and-dashes_123",
+		"utf8.métric.名前",
+		// Longer than hash/maphash's internal 128-byte chunk size so multi-chunk
+		// hashing is exercised across both String and Bytes paths.
+		string(make([]byte, 200)),
+	}
+	for i := 0; i < 200; i++ {
+		names = append(names, fmt.Sprintf("svc.pool.%03d.request_latency_ms", i))
+	}
+
+	for _, s := range names {
+		b := []byte(s)
+		gotStr := shardIndex(s)
+		gotBytes := shardIndex(b)
+		if gotStr != gotBytes {
+			t.Fatalf("shardIndex(%q) = %d for string, %d for []byte", s, gotStr, gotBytes)
+		}
+	}
+}
+
 // The hash runs on the ingest hot path, where record() is allocation-free.
-// hash/maphash.String / Bytes must not allocate here.
+// Neither the string nor []byte path may allocate.
 func TestShardIndexDoesNotAllocate(t *testing.T) {
 	name := "http.latency_ms"
 	if got := testing.AllocsPerRun(1000, func() { _ = shardIndex(name) }); got != 0 {
-		t.Errorf("shardIndex allocated %v times per call, want 0", got)
+		t.Errorf("shardIndex(string) allocated %v times per call, want 0", got)
+	}
+	nameBytes := []byte(name)
+	if got := testing.AllocsPerRun(1000, func() { _ = shardIndex(nameBytes) }); got != 0 {
+		t.Errorf("shardIndex([]byte) allocated %v times per call, want 0", got)
 	}
 }
 
