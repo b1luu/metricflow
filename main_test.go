@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1137,5 +1138,117 @@ func TestIngestHandlerReportsValidateEventsMessage(t *testing.T) {
 		if got := strings.TrimSpace(rec.Body.String()); got != err.Error() {
 			t.Errorf("POST %s: body = %q, want validateEvent's %q", body, got, err)
 		}
+	}
+}
+
+func TestValidateEventNumericBounds(t *testing.T) {
+	now := time.Now()
+	ts := now.UnixMilli()
+
+	cases := []struct {
+		name    string
+		value   float64
+		wantErr string
+	}{
+		{"exact positive limit", maxEventValue, ""},
+		{"exact negative limit", -maxEventValue, ""},
+		{"zero", 0, ""},
+		{"NaN", math.NaN(), "value must be finite"},
+		{"+Inf", math.Inf(1), "value must be finite"},
+		{"-Inf", math.Inf(-1), "value must be finite"},
+		{"just above positive limit", math.Nextafter(maxEventValue, math.Inf(1)), "value magnitude exceeds"},
+		{"just below negative limit", -math.Nextafter(maxEventValue, math.Inf(1)), "value magnitude exceeds"},
+		{"1e101", 1e101, "value magnitude exceeds"},
+		{"-1e101", -1e101, "value magnitude exceeds"},
+		{"1e308", 1e308, "value magnitude exceeds"},
+		{"-1e308", -1e308, "value magnitude exceeds"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ev := Event{Name: "cpu.load", Value: c.value, TS: ts}
+			errStr := validateEvent(now, ev)
+			errBytes := validateEventName(now, []byte(ev.Name), ev)
+
+			if (errStr == nil) != (errBytes == nil) || (errStr != nil && errStr.Error() != errBytes.Error()) {
+				t.Fatalf("string and bytes forms disagree: %v vs %v", errStr, errBytes)
+			}
+			switch {
+			case c.wantErr == "" && errStr != nil:
+				t.Errorf("value %v: got error %v, want accepted", c.value, errStr)
+			case c.wantErr != "" && errStr == nil:
+				t.Errorf("value %v: accepted, want error containing %q", c.value, c.wantErr)
+			case c.wantErr != "" && !strings.Contains(errStr.Error(), c.wantErr):
+				t.Errorf("value %v: error = %q, want substring %q", c.value, errStr, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestIngestRejectsExtremeValuesOverHTTP(t *testing.T) {
+	s := newStore()
+	ts := time.Now().UnixMilli()
+
+	for _, bad := range []string{
+		fmt.Sprintf(`{"name":"x","value":1e308,"ts":%d}`, ts),
+		fmt.Sprintf(`{"name":"x","value":-1e101,"ts":%d}`, ts),
+	} {
+		rec := postIngest(s, bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s: status = %d, want 400 (body %q)", bad, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "value magnitude exceeds") {
+			t.Errorf("POST %s: body = %q, want magnitude error", bad, rec.Body.String())
+		}
+	}
+	if metricCount(s) != 0 {
+		t.Fatalf("extreme values polluted the store: %d metrics", metricCount(s))
+	}
+
+	// Exact boundary is accepted and marshals cleanly on /stats.
+	okBody := fmt.Sprintf(`{"name":"x","value":1e100,"ts":%d}`, ts)
+	if rec := postIngest(s, okBody); rec.Code != http.StatusOK {
+		t.Fatalf("exact boundary 1e100 got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	stats := getStats(t, s, "?name=x")
+	if stats.Metrics["x"].Max != maxEventValue {
+		t.Errorf("max = %g, want %g", stats.Metrics["x"].Max, maxEventValue)
+	}
+}
+
+func TestIngestRejectsNonJSONTrailingWhitespace(t *testing.T) {
+	valid := ingestJSON("cpu.load", 1)
+
+	for name, trail := range map[string]string{
+		"space":         " ",
+		"tab":           "\t",
+		"crlf":          "\r\n",
+		"mixed json ws": " \t\r\n ",
+	} {
+		t.Run("accept_"+name, func(t *testing.T) {
+			s := newStore()
+			rec := postIngest(s, valid+trail)
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	for name, trail := range map[string]string{
+		"vertical tab": "\v",
+		"form feed":    "\f",
+		"nbsp":         "\u00a0",
+		"bom":          "\ufeff",
+	} {
+		t.Run("reject_"+name, func(t *testing.T) {
+			s := newStore()
+			rec := postIngest(s, valid+trail)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400 for trailing %q", rec.Code, trail)
+			}
+			if metricCount(s) != 0 {
+				t.Errorf("store recorded event despite non-JSON trailing bytes %q", trail)
+			}
+		})
 	}
 }

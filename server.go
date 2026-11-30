@@ -9,6 +9,7 @@ package main
 // client and a genuine firehose, so the failure modes are not hypothetical.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -85,6 +86,27 @@ const (
 	// they have to win from it.
 	shutdownGrace = readHeaderTimeout + drainBudget
 )
+
+// ingestReadTimeout bounds reading a single-event /ingest body. Unlike
+// readTimeout (30s for 1 MiB batches), a single event is at most 4 KiB and
+// should arrive promptly. Defined as a var so TCP tests can exercise the
+// timeout without waiting two real seconds.
+var ingestReadTimeout = 2 * time.Second
+
+// writeJSON marshals v before committing response headers so a marshal
+// failure (such as a non-finite float) fails closed with a clean 500 rather
+// than a truncated JSON body under a 200.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("writeJSON: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
 
 // newServer builds the HTTP server with every timeout set.
 //
@@ -250,6 +272,13 @@ func (sw *statusWriter) WriteHeader(code int) {
 func (sw *statusWriter) Write(b []byte) (int, error) {
 	sw.wrote = true
 	return sw.ResponseWriter.Write(b)
+}
+
+// Unwrap exposes the underlying ResponseWriter so http.ResponseController and
+// http.MaxBytesReader can reach net/http's connection-level hooks (read
+// deadlines and requestTooLarge fast-close) through recoverPanic.
+func (sw *statusWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
 }
 
 // recoverPanic turns a panicking handler into a 500 instead of a dropped
