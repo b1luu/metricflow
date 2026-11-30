@@ -841,8 +841,16 @@ func run(ctx context.Context, ln net.Listener) error {
 		case res.from == "":
 			log.Printf("no snapshot at %s yet; starting empty", snapPath)
 		default:
-			log.Printf("restored %d metrics (%d buckets) from %s, %d dropped as stale",
-				res.loaded, res.buckets, res.from, res.dropped)
+			log.Printf("restored %d metrics (%d buckets) from %s; "+
+				"dropped: %d stale, %d over cap, %d reserved",
+				res.loaded, res.buckets, res.from, res.stale, res.overCap, res.reserved)
+			if res.overCap > 0 {
+				// Unlike a stale metric, this one may still be in use, and
+				// its events are refused for as long as its shard is full.
+				log.Printf("WARNING: %d metrics did not fit under the cap of %d per shard "+
+					"and were not restored; they may be refused until space frees up",
+					res.overCap, perShard)
+			}
 		}
 
 		// One write immediately, so a path the operator got wrong is found

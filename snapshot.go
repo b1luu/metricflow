@@ -464,13 +464,29 @@ func readHistBuckets(r *reader) map[int32]int64 {
 	return m
 }
 
+// loadResult counts the metrics load took and, by reason, the ones it left.
+//
+// The reasons are separate because they mean different things. A stale
+// metric is retention working (§10). One over the cap may still be in use,
+// and calling that stale hid it. A reserved one means the file was not
+// written by this server.
+type loadResult struct {
+	loaded  int
+	buckets int
+
+	stale    int
+	overCap  int
+	reserved int
+}
+
 // load inserts a decoded snapshot into the store, dropping anything that has
 // aged out since it was written.
 //
 // It reports what it took and what it left behind, because both are things
 // an operator wants in the log: a restart that silently restored a third of
 // its metrics would look exactly like one that restored all of them.
-func (s *Store) load(metrics []snapshotMetric, now time.Time) (loaded, dropped, buckets int) {
+func (s *Store) load(metrics []snapshotMetric, now time.Time) loadResult {
+	var res loadResult
 	cutoff := windowStart(now, window)
 
 	for _, m := range metrics {
@@ -483,13 +499,13 @@ func (s *Store) load(metrics []snapshotMetric, now time.Time) (loaded, dropped, 
 			}
 		}
 		if len(live) == 0 {
-			dropped++
+			res.stale++
 			continue
 		}
 		// The reserved namespace is never written, so a file containing it
 		// was not written by this server. Refused rather than trusted.
 		if reserved(m.name) {
-			dropped++
+			res.reserved++
 			continue
 		}
 
@@ -500,16 +516,16 @@ func (s *Store) load(metrics []snapshotMetric, now time.Time) (loaded, dropped, 
 		// be able to exceed it just because the data used to fit.
 		if _, exists := sh.aggs[m.name]; !exists && len(sh.aggs) >= s.perShardCap() {
 			sh.mu.Unlock()
-			dropped++
+			res.overCap++
 			continue
 		}
 		sh.aggs[m.name] = live
 		sh.mu.Unlock()
 
-		loaded++
-		buckets += len(live)
+		res.loaded++
+		res.buckets += len(live)
 	}
-	return loaded, dropped, buckets
+	return res
 }
 
 // snapshotter owns one snapshot file, the generation behind it, and the
@@ -661,10 +677,8 @@ func syncDir(dir string) {
 
 // restoreResult is what a startup restore did, and what it could not do.
 type restoreResult struct {
-	from     string // the file actually loaded; empty if none was usable
-	loaded   int
-	dropped  int
-	buckets  int
+	loadResult
+	from     string   // the file actually loaded; empty if none was usable
 	problems []string // why the newer candidates were passed over
 }
 
@@ -712,7 +726,7 @@ func (sn *snapshotter) restore(now time.Time) restoreResult {
 		}
 
 		res.from = candidate
-		res.loaded, res.dropped, res.buckets = sn.store.load(metrics, now)
+		res.loadResult = sn.store.load(metrics, now)
 		return res
 	}
 	return res

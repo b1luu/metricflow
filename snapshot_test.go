@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -95,9 +97,9 @@ func TestSnapshotRoundTripsAStore(t *testing.T) {
 	}
 
 	restored := newStore()
-	loaded, dropped, _ := restored.load(metrics, now)
-	if loaded != len(before) || dropped != 0 {
-		t.Fatalf("loaded %d / dropped %d, want %d / 0", loaded, dropped, len(before))
+	res := restored.load(metrics, now)
+	if res.loaded != len(before) || res.stale+res.overCap+res.reserved != 0 {
+		t.Fatalf("load = %+v, want all %d loaded and none dropped", res, len(before))
 	}
 
 	after := storeDump(restored)
@@ -215,8 +217,8 @@ func TestSnapshotExcludesTheReservedNamespace(t *testing.T) {
 		buckets: map[int64]*Agg{bucketAt(0): {Count: 1, Sum: 0, Min: 0, Max: 0}},
 	}}
 	restored := newStore()
-	if loaded, dropped, _ := restored.load(forged, now); loaded != 0 || dropped != 1 {
-		t.Errorf("loaded %d / dropped %d a reserved name, want 0 / 1", loaded, dropped)
+	if got, want := restored.load(forged, now), (loadResult{reserved: 1}); got != want {
+		t.Errorf("load of a reserved name = %+v, want %+v", got, want)
 	}
 }
 
@@ -269,12 +271,9 @@ func TestAnEntirelyStaleSnapshotLoadsNothing(t *testing.T) {
 	}
 
 	restored := newStore()
-	loaded, dropped, _ := restored.load(metrics, time.Now())
-	if loaded != 0 {
-		t.Errorf("loaded %d metrics from a snapshot older than the window", loaded)
-	}
-	if dropped != len(metrics) {
-		t.Errorf("dropped %d of %d", dropped, len(metrics))
+	got := restored.load(metrics, time.Now())
+	if want := (loadResult{stale: 1}); got != want {
+		t.Errorf("load of a snapshot older than the window = %+v, want %+v", got, want)
 	}
 }
 
@@ -293,13 +292,11 @@ func TestLoadRespectsTheCardinalityCap(t *testing.T) {
 		})
 	}
 
-	loaded, dropped, _ := s.load(metrics, now)
+	res := s.load(metrics, now)
 
-	if loaded != maxMetricsPerShard {
-		t.Errorf("loaded %d metrics onto one shard, want the cap %d", loaded, maxMetricsPerShard)
-	}
-	if dropped != 50 {
-		t.Errorf("dropped %d, want 50", dropped)
+	want := loadResult{loaded: maxMetricsPerShard, buckets: maxMetricsPerShard, overCap: 50}
+	if res != want {
+		t.Errorf("load = %+v, want %+v", res, want)
 	}
 	if got := metricCount(s); got != maxMetricsPerShard {
 		t.Errorf("store holds %d metrics, past the cap", got)
@@ -451,12 +448,11 @@ func TestWriteAndReadSnapshotFile(t *testing.T) {
 
 	restored := newStore()
 	res := newSnapshotter(restored, path).restore(now)
-	loaded, dropped, buckets := res.loaded, res.dropped, res.buckets
 	if len(res.problems) != 0 {
 		t.Fatalf("problems restoring: %v", res.problems)
 	}
-	if loaded != 50 || dropped != 0 || buckets != 50 {
-		t.Errorf("loaded %d / dropped %d / %d buckets, want 50 / 0 / 50", loaded, dropped, buckets)
+	if want := (loadResult{loaded: 50, buckets: 50}); res.loadResult != want {
+		t.Errorf("load = %+v, want %+v", res.loadResult, want)
 	}
 	if got := metricCount(restored); got != 50 {
 		t.Errorf("restored store holds %d metrics, want 50", got)
@@ -473,8 +469,8 @@ func TestReadingAMissingSnapshotIsNotAnError(t *testing.T) {
 	if len(res.problems) != 0 {
 		t.Errorf("a missing snapshot produced problems: %v", res.problems)
 	}
-	if res.loaded != 0 || res.dropped != 0 || res.buckets != 0 {
-		t.Errorf("got %d / %d / %d from a missing file", res.loaded, res.dropped, res.buckets)
+	if res.loadResult != (loadResult{}) {
+		t.Errorf("load = %+v from a missing file", res.loadResult)
 	}
 }
 
@@ -1959,9 +1955,9 @@ func TestAFullStoreSurvivesRestartsWithNothingDropped(t *testing.T) {
 	other := newStore()
 	other.key = otherShardKey
 	other.maxPerShard = perShard
-	if loaded, dropped, _ := other.load(metrics, now); dropped == 0 || loaded+dropped != total {
-		t.Fatalf("control: loaded %d and dropped %d of %d under a different key, want some dropped",
-			loaded, dropped, total)
+	if res := other.load(metrics, now); res.overCap == 0 || res.loaded+res.overCap != total {
+		t.Fatalf("control: load = %+v of %d under a different key, want some over the cap",
+			res, total)
 	}
 
 	for restart := 1; restart <= 2; restart++ {
@@ -2009,5 +2005,75 @@ func TestAFullStoreSurvivesRestartsWithNothingDropped(t *testing.T) {
 		if len(saved) != total {
 			t.Errorf("restart %d: the file holds %d metrics, want %d", restart, len(saved), total)
 		}
+	}
+}
+
+// The log has to say why a metric was not restored. Everything used to be
+// called stale, which is harmless, so one refused by the cap went unnoticed.
+func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		live   int // metrics on one shard, under a cap of 2
+		want   string
+		warned bool
+	}{
+		{"all fit", 2, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
+		{"some over the cap", 5, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 3 over cap, 0 reserved", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("METRICFLOW_MAX_METRICS", fmt.Sprint(2*shardCount))
+			path := filepath.Join(t.TempDir(), "snap.bin")
+
+			// Written as of two windows ago so that the old metric is still
+			// in the file. The live ones are stamped now, which is inside
+			// any later cutoff.
+			src := newStore()
+			now := time.Now()
+			then := now.Add(-2 * window)
+			seedBucket(src, "old.metric", then.Truncate(bucketWidth).Unix(),
+				&Agg{Count: 1, Sum: 1, Min: 1, Max: 1})
+			for _, name := range namesForShard(t, src, 0, tc.live) {
+				if err := src.record(now, Event{Name: name, Value: 1, TS: now.UnixMilli()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(path, src.snapshot(then), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Read only after the server has stopped, because it logs from
+			// other goroutines.
+			var buf bytes.Buffer
+			old := log.Writer()
+			log.SetOutput(&buf)
+			defer log.SetOutput(old)
+			_, stop := runUntil(t, path)
+			if err := stop(); err != nil {
+				t.Fatal(err)
+			}
+			log.SetOutput(old)
+
+			got := buf.String()
+			if want := fmt.Sprintf(tc.want, path); !strings.Contains(got, want) {
+				t.Errorf("log does not contain %q:\n%s", want, got)
+			}
+			warning := fmt.Sprintf("WARNING: %d metrics did not fit under the cap of 2 per shard", tc.live-2)
+			if strings.Contains(got, "did not fit") != tc.warned ||
+				tc.warned && !strings.Contains(got, warning) {
+				t.Errorf("over-cap warning wanted = %v; log:\n%s", tc.warned, got)
+			}
+
+			// No log line may contain the key, in hex or as numbers.
+			key := src.key.bytes()
+			for _, secret := range []string{
+				fmt.Sprintf("%x", key[:]),
+				fmt.Sprint(src.key.k0), fmt.Sprint(src.key.k1),
+				fmt.Sprintf("%x", src.key.k0), fmt.Sprintf("%x", src.key.k1),
+			} {
+				if strings.Contains(got, secret) {
+					t.Error("the shard key was written to the log")
+				}
+			}
+		})
 	}
 }

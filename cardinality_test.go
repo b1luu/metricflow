@@ -303,10 +303,10 @@ func TestLoadRespectsAConfiguredCap(t *testing.T) {
 		})
 	}
 
-	loaded, dropped, _ := s.load(metrics, now)
+	got := s.load(metrics, now)
 
-	if loaded != 2 || dropped != 3 {
-		t.Errorf("loaded %d and dropped %d, want 2 and 3", loaded, dropped)
+	if want := (loadResult{loaded: 2, buckets: 2, overCap: 3}); got != want {
+		t.Errorf("load = %+v, want %+v", got, want)
 	}
 }
 

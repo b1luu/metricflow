@@ -629,6 +629,7 @@ jobs:
           cp full.bin full-before.bin
 
           start full2.log
+          grep -E "restored .* 0 over cap" full2.log || { echo "the restore did not report 0 over cap"; cat full2.log; exit 1; }
           curl -sf "localhost:8080/stats?prefix=full." > full-after.json
           kill -TERM "$(cat server.pid)"
           wait_gone

@@ -182,7 +182,7 @@ file, then the one behind it:
 
 ```
 snapshot: snap.bin is unusable: snapshot checksum is 6b1d4f02, want c0a93e17
-restored 3 metrics (3 buckets) from snap.bin.prev, 0 dropped as stale
+restored 3 metrics (3 buckets) from snap.bin.prev; dropped: 0 stale, 0 over cap, 0 reserved
 ```
 
 The header records the bucket grid the keys were written on, and a snapshot
