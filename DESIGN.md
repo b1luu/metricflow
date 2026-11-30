@@ -3633,6 +3633,16 @@ why fifteen sections went by without noticing. At `=64` it is more than a
 quarter of the budget, and a shard whose whole allowance of two is taken by
 reserved names accepts no client metric at all, permanently.
 
+They can also take a shard past its cap, so the whole store can hold slightly
+more than the configured total. At `=64`, three of them on one shard make 65.
+Which shards they land on depends on the random shard key (§24): over 200,000
+random keys, the 13 published without persistence passed two on some shard
+21% of the time. The old fixed hash never put more than two together, so a CI
+check that the whole store held at most 64 always passed, then began failing
+at random. **What the cap limits under every key is client metrics**, so that
+is what CI now counts. It uses four clients, because one is limited to 64 new
+names every 10 seconds (§29) and could stop at 64 with no cap at all.
+
 Startup says so rather than fixing it. Counting only client names would make
 the knob mean exactly what it says, but it needs a per-shard counter kept in
 step with every insert and every sweep — a synchronisation invariant on the
@@ -3655,7 +3665,8 @@ enforcement site reverted to the constant, the rule reverted to the
 constant, and accepting a sub-`shardCount` value — each fail exactly one
 test. Live, `=5` refuses to start, `=64` logs `cardinality cap: 64 metrics
 (2 per shard); up to 18 of those hold the server's own metrics`, a flood of
-500 names per worker leaves the store at exactly 64 with 97.4% refused, and
+500 names per worker left the store at exactly 64 with 97.4% refused (under
+the old fixed hash; a random key can leave it slightly higher, as above), and
 `cardinality-pressure` fires at 51.2.
 
 CI checks the alert reaches `pending` rather than waiting for `firing`. The

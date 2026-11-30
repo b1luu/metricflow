@@ -1092,29 +1092,46 @@ jobs:
           grep -q "cardinality cap: 64 metrics (2 per shard)" server.log             || { echo "the effective cap was not logged"; cat server.log; exit 1; }
           grep "cardinality cap" server.log
 
+      # This counts client metrics, not everything in the store. The server's
+      # own metrics are never refused (§31), so they can take a shard past
+      # its cap. With two slots per shard, three of them on one shard put the
+      # store at 65 with the cap working. Whether that happens depends on the
+      # random shard key (§24).
+      #
+      # Clients are never admitted past the cap, so 64 is a limit for them
+      # under any key. Four of them, because each may only add 64 names every
+      # 10 seconds (§29): with one, a server that ignored the cap could stop
+      # at 64 and pass. Together they can add at least 256.
       - name: the configured cap is the one enforced
         run: |
-          ./loadgen -duration 5s -workers 8 -cardinality 500 -client flood -verify=false             > flood.log 2>&1
-          tail -4 flood.log
+          for c in 1 2 3 4; do
+            ./loadgen -duration 2s -workers 8 -cardinality 500 -client "flood$c" -verify=false > "flood$c.log" 2>&1
+            tail -4 "flood$c.log"
+          done
 
-          curl -sf --max-time 10 "localhost:8080/stats?prefix=metricflow.store." > store.json
+          curl -sf --max-time 10 "localhost:8080/stats?prefix=metric." > clients.json
+          curl -sf --max-time 10 "localhost:8080/stats?prefix=metricflow." > self.json
           python3 - <<'PY'
           import json, sys
 
-          with open("store.json") as f:
-              m = json.load(f)["metrics"]
-          held = m["metricflow.store.metrics"]["max"]
-          print("store holds %g metrics" % held)
+          def count(path):
+              with open(path) as f:
+                  return len(json.load(f)["metrics"])
 
-          # The point of the job. Against the old constant this would be
-          # somewhere near 32768; against the configured cap it is 64.
-          if held > 64:
-              sys.exit("the store holds %g metrics against a cap of 64; the "
-                       "configured cap is not being enforced" % held)
-          # And it really did fill, or nothing above was tested.
-          if held < 32:
-              sys.exit("the store holds only %g metrics; the flood did not "
-                       "reach the cap, so this proves nothing" % held)
+          clients, own = count("clients.json"), count("self.json")
+          print("store holds %d client metrics and %d of the server's own" % (clients, own))
+
+          # The point of the job. If the cap were ignored, the four clients
+          # would hold at least 256.
+          if clients > 64:
+              sys.exit("clients hold %d metrics against a cap of 64; the "
+                       "configured cap is not being enforced" % clients)
+          # And it really did fill, or nothing above was tested. Each of the
+          # server's own metrics takes at most one slot from clients, and
+          # there are at most 18.
+          if clients < 64 - 18:
+              sys.exit("clients hold only %d metrics; the flood did not "
+                       "reach the cap, so this proves nothing" % clients)
           PY
 
       # The default rule's threshold is 80% of the cap. Built from the
