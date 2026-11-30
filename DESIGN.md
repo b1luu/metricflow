@@ -1032,12 +1032,12 @@ merge for that metric can never take different locks for the same data.
 - The hash originally started as hand-rolled FNV-1a in `shard.go` rather than
   `hash/fnv`, because `hash/fnv` returns an interface whose `Write` escapes to
   the heap while `record` must stay allocation-free. That was later replaced
-  with `hash/maphash` (see **Adversarial shard targeting** below).
+  with a keyed hash (see **Adversarial shard targeting** below).
 - `shardCount` is a power of two, so the index is `hash & (shardCount-1)` —
   a mask, not a division. `TestShardCountIsAPowerOfTwo` asserts the property
   the mask silently depends on.
 
-**Adversarial shard targeting (why FNV-1a was replaced with `hash/maphash`).**
+**Adversarial shard targeting (why FNV-1a was replaced with keyed SipHash).**
 
 - *The flaw:* `fnv32(name) & 31` was unseeded and had no avalanche from high
   bits into the low 5 bits. Because FNV-1a only XORs each byte and multiplies
@@ -1053,38 +1053,89 @@ merge for that metric can never take different locks for the same data.
   FNV-1a, and a reproduction test (`TestShardIndexSpreadsCaseFlippedNames`)
   confirmed that 1,024 distinct case-flipped names all collapsed into 1 of 32
   shards.
-- *The fix:* `shard.go` now uses stdlib `hash/maphash` with a single
-  per-process seed (`var shardSeed = maphash.MakeSeed()` once at startup),
-  dispatching to `maphash.String` and `maphash.Bytes` for the `string` and
-  `[]byte` paths. Both forms produce identical shard indices for equal bytes
-  (`TestShardIndexStringAndBytesAgree`) and stay allocation-free on the ingest
-  hot path (`TestShardIndexDoesNotAllocate`, `TestIngestAllocatesNothingPerEvent`).
-  On a 23-byte metric name (`svc.checkout.latency_ms`), `BenchmarkShardIndex`
-  moved from 8.49 → 6.38 ns/op (`string`) and 10.34 → 5.29 ns/op (`[]byte`)
-  via runtime AES hashing, while single-goroutine `BenchmarkRecord` on an
-  8-byte name (`cpu.load`) ticked up slightly from 96.3 → 99.6 ns/op.
-- *The trade-off:*
-  - **Cross-restart instability:** a per-process seed means shard assignments
-    are deterministic within one process (every bucket of a metric still stays
-    under one lock) but are **not stable across restarts**, and fixed
-    hash-vector tests like the old `TestFnv32KnownValues` no longer apply.
-    Nothing in the server persists or depends on cross-restart shard indices:
-    snapshots (§32) serialize metric names and re-hash each name on
-    `Store.load()`, and all shard-targeting tests probe `shardIndex`
-    dynamically.
-  - **Predictable spread vs. resistance to targeting (`BenchmarkRecordParallelDistinctMetrics` +38%):**
-    under FNV-1a, `BenchmarkRecordParallelDistinctMetrics` went from 9.29 ns/op
-    to 12.85 ns/op (+38%) with `hash/maphash`. That benchmark assigns 16
-    goroutines sequential names (`metric.1`..`metric.16`). Because FNV-1a's
-    low-bit structure happened to scatter those 16 sequential suffixes onto 16
-    distinct shards with zero collisions, every goroutine got its own lock.
-    With a random per-process seed, 16 names drawn uniformly across 32 shards
-    average `32 * (1 - (31/32)^16) ≈ 12.7` distinct shards, so a few goroutines
-    now share a shard lock. That is an inherent trade-off of seeded hashing
-    (giving up lucky collision-free spread on sequential names in exchange for
-    stopping an adversary from forcing all names onto one shard), and it also
-    means `BenchmarkRecordParallelDistinctMetrics` now varies from run to run
-    depending on the process seed.
+- *The fix:* `shard.go` uses SipHash-2-4 with a random 128-bit key. Each
+  `Store` gets its key from `crypto/rand`, so a caller cannot work out
+  colliding names in advance. It is written out because the standard library
+  exports no keyed hash whose key can be saved, and `go.mod` has no
+  dependencies. `TestSipHashReferenceVectors` checks it against all 64
+  reference vectors. The `string` and `[]byte` forms run the same code
+  (`TestShardIndexStringAndBytesAgree`) and neither allocates
+  (`TestShardIndexDoesNotAllocate`, `TestIngestAllocatesNothingPerEvent`).
+- *Why 2-4 and not 1-3:* in a prototype, SipHash-1-3 took about 4 ns less per
+  hash. 2-4 has the larger security margin, and this key is long-lived.
+- *Why the key is saved:* the first version of this fix used `hash/maphash`,
+  whose seed cannot leave its process, so every restart moved names between
+  shards. A restore applies the per-shard cap (§27), so a name that moved to
+  a full shard was dropped, and its later events could be refused until space
+  freed up. No shard had to be full beforehand: in a simulation that only
+  kept starts with no full shard, 60 of 920 restarts at 30,000 names dropped
+  metrics, about 10 each time, and none of 1,000 did at 28,000. The old fixed
+  hash never did this. Trying new seeds until everything fits is no answer:
+  for a full store, every shard would need exactly 1,024 names.
+- *What saving it guarantees:* snapshots (§32) carry the key, and restore
+  adopts it before placing any metric. Nothing is dropped for being over the
+  cap if the cap, `shardCount`, hash and key are all unchanged and the store
+  starts empty, which `run()` ensures. Each shard only admits a new client
+  name while below its cap, and the server's own metrics, which may exceed
+  it, are never saved. Stale metrics are still dropped (§10), and lowering
+  the cap can still drop metrics.
+  `TestAFullStoreSurvivesRestartsWithNothingDropped` checks this with every
+  shard full, through two restarts, with a control under a different key that
+  must drop some. CI repeats it with real processes.
+- *The key is a secret, and it lasts:*
+  - Anyone who can read a snapshot, a backup or a copy of one can work out
+    names that share a shard, and those names keep working after a restart.
+    Collisions found by watching which names a full shard refuses also keep
+    working. That is the cost of saving the key. A leaked key removes the
+    protection against targeting, but the old FNV-1a hash had no secret.
+  - Snapshot files are written with mode 0600, set before the first byte, and
+    a write fails if the mode cannot be set. Windows has no such mode: the
+    directory's ACL decides who can read them, so restrict the directory.
+    Neither protects backups or copies. An existing file with wider
+    permissions is replaced, not reused: `snap.bin` at startup, and
+    `snap.bin.prev` at the next write about 10 seconds later. Until then, an
+    old `.prev` keeps its permissions.
+  - The key is never logged. The checksum catches damage, not tampering:
+    someone who can write the file can choose the key. An all-zero key is
+    refused because it can only be a mistake.
+  - Do not copy one snapshot to several servers. They would share a key, so
+    names that collide on one would collide on all of them.
+  - To change the key, stop the server, move or delete **both** `snap.bin`
+    and `snap.bin.prev`, and start it again. The saved window, up to 60
+    seconds, is lost. With persistence off, every process has a new key.
+- *The cost:* medians, with the range in brackets, over 10 fresh processes
+  per version, alternating which ran first, at `-benchtime=1s -count=1`
+  (Ryzen 7 7800X3D, 16 threads, Windows, Go 1.27.0). FNV-1a is commit
+  `0800a46`, measured again alongside the final code (`6245755`). Both
+  versions allocate the same: none per `ShardIndex` or `Record`, and 16 per
+  HTTP request.
+
+  | benchmark | FNV-1a | SipHash-2-4 | change in median |
+  | --- | --- | --- | --- |
+  | `ShardIndex/string` (23 bytes) | 9.26 ns (8.99–9.81) | 16.55 ns (15.84–17.39) | +79% |
+  | `ShardIndex/bytes` (23 bytes) | 10.80 ns (10.45–11.49) | 16.41 ns (15.44–17.46) | +52% |
+  | `Record` | 99.5 ns (95.4–100.7) | 106.5 ns (103.7–108.6) | +7.0% |
+  | `RecordForExistingMetric` | 100.0 ns (95.0–104.0) | 106.7 ns (104.0–112.3) | +6.7% |
+  | `RecordParallelSameMetric` | 165.0 ns (123.7–169.4) | 174.3 ns (130.7–179.1) | +5.7% |
+  | `RecordParallelDistinctMetrics` | 9.75 ns (9.34–10.89) | 12.61 ns (11.26–15.77) | +29% |
+  | `IngestHandler` | 2013 ns (1734–2058) | 1966 ns (1792–2079) | −2.3% |
+  | `IngestBatch/size=100`, per event | 251.1 ns (242.7–275.2) | 250.7 ns (236.2–283.5) | −0.2% |
+  | `IngestBatch/size=10000`, per event | 228.5 ns (224.9–267.4) | 234.4 ns (220.0–256.9) | +2.6% |
+
+  The `Record` ranges do not overlap, so its 7 ns is a real cost: it is the
+  slower hash. The ingest ranges do overlap, so these runs show no clear
+  difference there, which is not proof that there is none.
+- *Why `RecordParallelDistinctMetrics` is a range:* it uses one name per
+  `GOMAXPROCS` worker, `metric.1` to `metric.16` on this machine. FNV-1a
+  happens to put those on 16 different shards, so no two share a lock. Under
+  a random key, 16 names land on `32 * (1 - (31/32)^16) ≈ 12.7` shards on
+  average, so some do. How many depends on the key, and so does the result.
+  `newStore` makes a new key on every call, and the benchmark framework calls
+  a benchmark several times while choosing `b.N`, so the figure a run reports
+  comes from the key of its last call. A `-count=N` repeat also gets a new
+  key. A server restored from a snapshot keeps its key, so its names stay
+  where they were. This is the trade: a lucky spread on sequential names is
+  given up so that nobody can choose a bad one.
 
 **Why 32.** It is roughly twice the hardware thread count of a typical
 machine, which leaves headroom for uneven hashing without making the store
@@ -1094,7 +1145,8 @@ the benchmarks below are what a future tuning exercise would move.
 
 **The measurement** (Ryzen 7 7800X3D, 16 threads, `-benchtime=2s -count=6`,
 median; both sides measured on this machine on the same code, so the numbers
-compare):
+compare; taken with the original FNV-1a hash, so see the cost table above for
+SipHash):
 
 | benchmark | one lock | sharded | sharded + padded |
 | --- | --- | --- | --- |
@@ -1476,9 +1528,11 @@ every ingest would touch it — precisely the single point of contention §24
 spent a slice removing. A per-shard check costs nothing: the shard lock is
 already held and the count is a `len()` on a map already in hand.
 
-What that gives up is exactness. Seeded `hash/maphash` (§24) spreads names
-evenly so a realistic workload fills shards at about the same rate and prevents
-an adversary from pre-computing colliding names; even if one shard fills first,
+What that gives up is exactness. Keyed SipHash (§24) spreads names evenly, so
+a realistic workload fills shards at about the same rate, and without the key
+an adversary cannot pre-compute colliding names. The key is saved with each
+snapshot, so a full store still fits after a restart. Even if one shard fills
+first,
 that is the *better* failure: the blast radius is one shard and the other 31
 are untouched, where a global cap would have let one flood lock out every
 metric in the store.
@@ -2202,9 +2256,46 @@ loading refuses them too.
 **Restoring respects what is already true of the store.** Buckets that aged out
 while the server was down are dropped — retention (§10), not data loss. The
 cardinality cap still applies (§27), so a snapshot taken under a larger cap
-cannot exceed a smaller one just because the data used to fit. Both counts are
-logged, because a restart that silently restored a third of its metrics would
-look exactly like one that restored all of them.
+cannot exceed a smaller one just because the data used to fit. What was
+restored is logged, and what was dropped is logged by reason: stale, over cap
+or reserved. A restart that silently restored a third of its metrics would
+look exactly like one that restored all of them. Everything dropped used to be
+called stale, which is harmless, and that hid metrics the cap had refused. Any
+over the cap now also log a warning, because they may still be in use and be
+refused until space frees up.
+
+**The shard key goes in the file** (§24), so names return to the shards they
+came from. The v3 header is magic, written-at, grid, the 16-byte key, then the
+metric count, all covered by the checksum.
+
+- *The key comes from the file that is loaded.* The whole file is decoded
+  before its key is used, so a damaged file cannot change the key. If restore
+  falls back to `.prev` (§33), it uses that file's key, even if the current
+  file holds a different one. A key is refused once the store holds metrics.
+- *With no usable file,* the store is empty and keeps its new key, which the
+  startup write saves.
+- *The file is a secret,* written with mode 0600. §24 covers what a leak
+  costs, Windows, backups, copies and changing the key.
+- *The magic also stands for the hash.* A key only means anything under the
+  hash it was used with, so changing the hash needs a new version.
+
+**A v2 file is still read.** Its data is all valid, unlike the v1 files §42
+refuses, and only the header differs. Refusing it would lose the whole window
+on every upgrade. Clients would then have to register their names again at 64
+per client every 10 seconds (§29), about 85 minutes for one client with 32,768
+names. A v2 file has no key, so the server keeps its own new one and the
+startup write saves it as v3. **Names move once on that upgrade, so a nearly
+full store can still drop some metrics**, with the warning above. In a
+prototype, restoring a completely full store under a different key dropped
+373 of 32,768. The v2 test file was written by the last code to use that
+format, not by this encoder.
+
+**Rolling back to v2 code** loses the window unless `.prev` is still a recent
+v2 file, because v2 code refuses v3 files. Its first write replaces
+`snap.bin`, and its second replaces `.prev`. After that the key is gone, and
+upgrading again counts as a new v2 upgrade. Upgrading before the second write
+leaves a v2 `snap.bin` beside an older v3 `.prev`. Reading v2 means the newer
+file is used.
 
 **Two failures, treated oppositely**, and the asymmetry is deliberate. A path
 the operator got wrong, or a corrupt file, is **fatal at startup**: it is
@@ -2238,7 +2329,7 @@ shutdown, no final snapshot:
 
 ```
 before:   4 metrics, 2212100 / 2200100 / 2213300 / 2206000 events, p99 10.075
-restart:  restored 4 metrics (4 buckets), 0 dropped as stale
+restart:  restored 4 metrics (4 buckets); dropped: 0 stale, 0 over cap, 0 reserved
 after:    identical counts, identical p99
 ```
 
@@ -2256,8 +2347,8 @@ promise of zero.
   fall back on: a snapshot that is corrupt on disk means starting empty, after
   being told so. Keeping the last good one would be cheap and is the first
   thing to add if this is ever operated seriously. (§33 adds it.)
-- *No format migration.* The version is part of the magic, so a future format
-  is refused rather than misread — an upgraded server starts empty and says
+- *No general format migration.* v2 is read, as above. Otherwise the version
+  is part of the magic, so a future format is refused rather than misread — an upgraded server starts empty and says
   why. That is the right failure, but it is a failure.
 - *No compression.* 9 MB at full cardinality is not worth a dependency or a
   hand-rolled encoder, and the file is written once every ten seconds.
@@ -2357,7 +2448,7 @@ graceful shutdown, then the current generation overwritten with garbage:
 
 ```
 snapshot: .../snap.bin is unusable: snapshot is too short to be one
-restored 3 metrics (3 buckets) from .../snap.bin.prev, 0 dropped as stale
+restored 3 metrics (3 buckets) from .../snap.bin.prev; dropped: 0 stale, 0 over cap, 0 reserved
 
   svc.checkout     count=6  avg=5.33333  p99=13.0663  survived
   svc.login        count=6  avg=5.33333  p99=13.0663  survived
@@ -3069,6 +3160,9 @@ refused as "written by a different version" and a deployment upgrading to
 this loses its window once. That is the cost §32 accepted when it chose to
 have no format migration, and it is the cheaper half of the trade: the
 alternative is reading a file whose grid cannot be known.
+
+(v3 later added the shard key, and it does read v2 files: their grid is
+recorded, so nothing in them has to be guessed. See §32.)
 
 **Live**, with two binaries built from this tree, one at 15s and one at 10s:
 

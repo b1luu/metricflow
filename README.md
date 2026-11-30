@@ -197,8 +197,32 @@ snap.bin is unusable: snapshot was written on a 15s bucket grid;
 this server uses 10s
 ```
 
-Changing the format costs a deployment one window, once, because the version
-lives in the magic so a format change cannot be mistaken for corruption.
+The header also holds the secret key that decides which shard each metric
+lives on (§24). Keeping it means a full store still fits after a restart. If
+the cap and the hash have not changed, nothing is dropped for being over the
+cap. The log gives the reason for every dropped metric, and warns if any were
+over the cap, because those may be refused until space frees up.
+
+**Treat snapshot files as secrets.** Anyone who can read one can work out
+metric names that all land on one shard, and those names keep working after a
+restart.
+
+- Files are written with mode `0600`, and a write fails if that cannot be set.
+  On Windows, the directory's ACL decides who can read them, so restrict the
+  directory. Protect backups and copies too.
+- If `snap.bin.prev` already exists with wider permissions, it keeps them
+  until it is replaced about 10 seconds after startup.
+- Do not copy one snapshot to several servers, or they will share a key.
+- To change the key, stop the server, move or delete **both** `snap.bin` and
+  `snap.bin.prev`, then start it again. This loses the saved window, up to 60
+  seconds.
+
+**Upgrading from a v2 snapshot** keeps its data. v2 has no key, so metrics
+move between shards once, and a nearly full store can drop some on that first
+start. **Rolling back** to a version that only reads v2 starts empty unless
+`snap.bin.prev` is still a recent v2 file. Other format changes cost a
+deployment one window, once. The version lives in the magic, so a format
+change cannot be mistaken for corruption.
 
 A bad *path* still stops startup — that is a configuration error, and refusing
 is the only way to make it visible. A *corrupt file* does not. Refusing there
