@@ -1029,15 +1029,47 @@ merge for that metric can never take different locks for the same data.
   metric's whole series together, which is the unit every operation works on.
 - A `map[string]*lock` would need its own lock to look up the lock. A fixed
   array of shards needs no allocation and no bookkeeping.
-- The hash is FNV-1a, hand-rolled in `shard.go` rather than taken from
-  `hash/fnv`. The stdlib version returns an interface, which escapes to the
-  heap; `record` is allocation-free and must stay that way.
-  `TestFnv32DoesNotAllocate` holds that line, and `TestFnv32KnownValues`
-  pins the hash against canonical vectors, so an "optimisation" that changes
-  the mapping shows up as a failing test rather than as mysterious behaviour.
+- The hash originally started as hand-rolled FNV-1a in `shard.go` rather than
+  `hash/fnv`, because `hash/fnv` returns an interface whose `Write` escapes to
+  the heap while `record` must stay allocation-free. That was later replaced
+  with `hash/maphash` (see **Adversarial shard targeting** below).
 - `shardCount` is a power of two, so the index is `hash & (shardCount-1)` —
   a mask, not a division. `TestShardCountIsAPowerOfTwo` asserts the property
   the mask silently depends on.
+
+**Adversarial shard targeting (why FNV-1a was replaced with `hash/maphash`).**
+
+- *The flaw:* `fnv32(name) & 31` was unseeded and had no avalanche from high
+  bits into the low 5 bits. Because FNV-1a only XORs each byte and multiplies
+  by an odd prime mod 2^32, `(h * prime) mod 32` depends strictly on the low 5
+  bits of each input byte (`s[i] & 31`); bits 5–7 never affect the shard index.
+  Normal traffic still spread evenly across all 32 shards (`svc.0`..`svc.999`
+  hit every shard), so this was not a normal-traffic skew problem — it was an
+  *adversarial* one. Any caller could flip bit 5 (ASCII case, e.g. `"cpu.load"`
+  vs `"CPU.LOAD"`) to generate thousands of distinct metric names that all hit
+  one shard, piling onto its mutex and exhausting its 1,024-name cardinality
+  cap (§27) while the other 31 shards sat empty.
+- *How it was found:* code review of `shard.go` flagged the low-bit mask on
+  FNV-1a, and a reproduction test (`TestShardIndexSpreadsCaseFlippedNames`)
+  confirmed that 1,024 distinct case-flipped names all collapsed into 1 of 32
+  shards.
+- *The fix:* `shard.go` now uses stdlib `hash/maphash` with a single
+  per-process seed (`var shardSeed = maphash.MakeSeed()` once at startup),
+  dispatching to `maphash.String` and `maphash.Bytes` for the `string` and
+  `[]byte` paths. Both forms produce identical shard indices for equal bytes
+  (`TestShardIndexStringAndBytesAgree`) and stay allocation-free on the ingest
+  hot path (`TestShardIndexDoesNotAllocate`, `TestIngestAllocatesNothingPerEvent`).
+  On a 23-byte metric name (`svc.checkout.latency_ms`), `BenchmarkShardIndex`
+  moved from 8.49 → 6.38 ns/op (`string`) and 10.34 → 5.29 ns/op (`[]byte`)
+  via runtime AES hashing, while single-goroutine `BenchmarkRecord` on an
+  8-byte name (`cpu.load`) ticked up slightly from 96.3 → 99.6 ns/op.
+- *The trade-off:* a per-process seed means shard assignments are deterministic
+  within one process (every bucket of a metric still stays under one lock) but
+  are **not stable across restarts**, and fixed hash-vector tests like the old
+  `TestFnv32KnownValues` no longer apply. Nothing in the server persists or
+  depends on cross-restart shard indices: snapshots (§32) serialize metric
+  names and re-hash each name on `Store.load()`, and all shard-targeting tests
+  probe `shardIndex` dynamically.
 
 **Why 32.** It is roughly twice the hardware thread count of a typical
 machine, which leaves headroom for uneven hashing without making the store
