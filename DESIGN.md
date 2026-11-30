@@ -1063,13 +1063,28 @@ merge for that metric can never take different locks for the same data.
   moved from 8.49 → 6.38 ns/op (`string`) and 10.34 → 5.29 ns/op (`[]byte`)
   via runtime AES hashing, while single-goroutine `BenchmarkRecord` on an
   8-byte name (`cpu.load`) ticked up slightly from 96.3 → 99.6 ns/op.
-- *The trade-off:* a per-process seed means shard assignments are deterministic
-  within one process (every bucket of a metric still stays under one lock) but
-  are **not stable across restarts**, and fixed hash-vector tests like the old
-  `TestFnv32KnownValues` no longer apply. Nothing in the server persists or
-  depends on cross-restart shard indices: snapshots (§32) serialize metric
-  names and re-hash each name on `Store.load()`, and all shard-targeting tests
-  probe `shardIndex` dynamically.
+- *The trade-off:*
+  - **Cross-restart instability:** a per-process seed means shard assignments
+    are deterministic within one process (every bucket of a metric still stays
+    under one lock) but are **not stable across restarts**, and fixed
+    hash-vector tests like the old `TestFnv32KnownValues` no longer apply.
+    Nothing in the server persists or depends on cross-restart shard indices:
+    snapshots (§32) serialize metric names and re-hash each name on
+    `Store.load()`, and all shard-targeting tests probe `shardIndex`
+    dynamically.
+  - **Predictable spread vs. resistance to targeting (`BenchmarkRecordParallelDistinctMetrics` +38%):**
+    under FNV-1a, `BenchmarkRecordParallelDistinctMetrics` went from 9.29 ns/op
+    to 12.85 ns/op (+38%) with `hash/maphash`. That benchmark assigns 16
+    goroutines sequential names (`metric.1`..`metric.16`). Because FNV-1a's
+    low-bit structure happened to scatter those 16 sequential suffixes onto 16
+    distinct shards with zero collisions, every goroutine got its own lock.
+    With a random per-process seed, 16 names drawn uniformly across 32 shards
+    average `32 * (1 - (31/32)^16) ≈ 12.7` distinct shards, so a few goroutines
+    now share a shard lock. That is an inherent trade-off of seeded hashing
+    (giving up lucky collision-free spread on sequential names in exchange for
+    stopping an adversary from forcing all names onto one shard), and it also
+    means `BenchmarkRecordParallelDistinctMetrics` now varies from run to run
+    depending on the process seed.
 
 **Why 32.** It is roughly twice the hardware thread count of a typical
 machine, which leaves headroom for uneven hashing without making the store
