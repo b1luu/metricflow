@@ -20,7 +20,7 @@ jobs:
     permissions:
       contents: write # create the draft release and upload to it
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the changelog is built from history since the last tag
       - uses: actions/setup-go@v5
@@ -41,7 +41,7 @@ jobs:
       contents: read
       packages: write # push to ghcr.io
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
