@@ -35,6 +35,14 @@ Event shape (see `Event` in `main.go`):
 Every section opens with a one-line summary, so this document can be skimmed
 for *what* was decided and read in full only where the *why* matters.
 
+**About the numbers.** Unless a section says otherwise, measurements were
+taken on *the development machine*: a Ryzen 7 7800X3D (8 cores, 16 threads)
+running Windows, with a 32-bit gcc. Two of its limits shape this document.
+It cannot run the race detector, which is why CI exists (§22). Its clock
+ticks only every ~0.5 ms, which is why `loadgen` refuses to report a
+latency finer than that (§21). Your numbers will differ. The benchmarks
+are checked in so you can measure them yourself.
+
 **The shape of the store**
 
 - [1. Store the conclusion, not the events](#1-store-the-conclusion-not-the-events)  
@@ -93,8 +101,8 @@ for *what* was decided and read in full only where the *why* matters.
   The invariant is exactness: every accepted event counted once, and nothing else counted at all.
 - [21. `cmd/loadgen`: the claim that needs a real socket](#21-cmdloadgen-the-claim-that-needs-a-real-socket)  
   A real socket is the only way to prove the server recorded exactly what it accepted over HTTP.
-- [22. CI exists to run the things this machine can't](#22-ci-exists-to-run-the-things-this-machine-cant)  
-  Every CI job runs something this development machine structurally cannot, starting with the race detector.
+- [22. CI exists to run what the development machine can't](#22-ci-exists-to-run-what-the-development-machine-cant)  
+  Every CI job runs something the development machine structurally cannot, starting with the race detector.
 
 **Percentiles**
 
@@ -836,7 +844,7 @@ whose running total stays far below 2⁵³, where every intermediate is exactly
 representable and any order yields the identical result. `Count`, `Min` and
 `Max` are order-independent regardless, so they need no such care.
 
-**On `go test -race`:** it needs a 64-bit C toolchain, which this development
+**On `go test -race`:** it needs a 64-bit C toolchain, which the development
 machine (Windows, 32-bit gcc) doesn't have — the tests above catch lost
 updates and Go's own concurrent-map panic, but not the subtler races a
 detector would find. That gap is closed in CI rather than caveated forever;
@@ -893,7 +901,7 @@ verify: OK - 106215 accepted, 106215 recorded
   workers the run measures TCP handshakes. Response bodies must also be
   drained and closed, or the connection never returns to the idle pool and
   the tuning is silently undone.
-- **`time.Now()` on this machine ticks every ~530–580µs** — 9999 of 10000
+- **`time.Now()` on the development machine ticks every ~530–580µs** — 9999 of 10000
   back-to-back reads return an identical value. The first working version
   proudly reported `p50 0s`, which would mean instant responses; it actually
   meant most requests finished inside a single clock tick. `clockResolution()`
@@ -901,16 +909,16 @@ verify: OK - 106215 accepted, 106215 recorded
   printing `<557µs`. Same principle as `StateNoData` (§18): an instrument
   should say "I can't tell" rather than something confident and wrong.
 
-### 22. CI exists to run the things this machine can't
+### 22. CI exists to run what the development machine can't
 
-> **In one line:** Every CI job runs something this development machine
+> **In one line:** Every CI job runs something the development machine
 > structurally cannot, starting with the race detector.
 
 `.github/workflows/ci.yml` is not box-ticking. Every job is there because it
 checks something the development environment structurally cannot.
 
 - **`go test -race` is the whole point.** The race detector needs a 64-bit C
-  toolchain; this machine's gcc is 32-bit, so §20's concurrency tests have
+  toolchain; the development machine's gcc is 32-bit, so §20's concurrency tests have
   only ever proven they catch *lost updates* and Go's own concurrent-map
   panic. Linux runners have the toolchain. Rather than caveat that
   permanently, the claim gets checked on every push.
@@ -1126,7 +1134,7 @@ merge for that metric can never take different locks for the same data.
   slower hash. The ingest ranges do overlap, so these runs show no clear
   difference there, which is not proof that there is none.
 - *Why `RecordParallelDistinctMetrics` is a range:* it uses one name per
-  `GOMAXPROCS` worker, `metric.1` to `metric.16` on this machine. FNV-1a
+  `GOMAXPROCS` worker, `metric.1` to `metric.16` on the development machine. FNV-1a
   happens to put those on 16 different shards, so no two share a lock. Under
   a random key, 16 names land on `32 * (1 - (31/32)^16) ≈ 12.7` shards on
   average, so some do. How many depends on the key, and so does the result.
@@ -1144,7 +1152,7 @@ nobody has data for. The honest statement is that 32 was chosen, not tuned —
 the benchmarks below are what a future tuning exercise would move.
 
 **The measurement** (Ryzen 7 7800X3D, 16 threads, `-benchtime=2s -count=6`,
-median; both sides measured on this machine on the same code, so the numbers
+median; both sides measured on the same machine and the same code, so the numbers
 compare; taken with the original FNV-1a hash, so see the cost table above for
 SipHash):
 
@@ -1999,7 +2007,7 @@ had to be taught rather than guessed:
 - the number grammar rejects `01`, `1.`, `.5` and `+1`.
 
 **The table found three divergences before the fuzzer ran.** A bare `null`
-decodes to the zero value; my first version demanded an object. And skipping
+decodes to the zero value; the first version demanded an object. And skipping
 unknown fields by counting brackets accepted `{"a":{"b":}}` and `{"a":[1,]}` —
 both balance perfectly and neither is JSON. Skipping now parses properly, with
 a depth limit matching `encoding/json`'s, because without one a body of open
@@ -3021,7 +3029,7 @@ with nothing looking wrong until the numbers did. A test overwrites the
 caller's buffer in place and checks the stored name survived; an
 `unsafe.String` version of the insert fails it.
 
-**Two of the three teeth checks I first wrote were not faithful**, and the
+**Two of the first three teeth checks were not faithful**, and the
 reason is worth recording. A per-event string conversion that does not escape
 is stack-allocated, and `testing.AllocsPerRun` counts heap allocations only —
 so a single-event check passes against a version that reintroduces the
