@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"runtime/debug"
@@ -167,6 +168,29 @@ func inFlightLimit() (int, error) {
 			"zero would shed every request", n)
 	}
 	return n, nil
+}
+
+// defaultAddr is where the server listens when METRICFLOW_ADDR is unset.
+const defaultAddr = ":8080"
+
+// listenAddr is defaultAddr, unless METRICFLOW_ADDR overrides it.
+//
+// Checked here rather than left to net.Listen, because the likeliest mistake
+// is a bare port. "8080" has no colon, and net.Listen's complaint about it -
+// "missing port in address" - reads as the opposite of what went wrong. Set
+// but empty is refused like every other METRICFLOW_* variable: an operator
+// who wrote METRICFLOW_ADDR= meant something, and a server that silently
+// took :8080 instead would be listening somewhere they did not ask for.
+func listenAddr() (string, error) {
+	v, ok := os.LookupEnv("METRICFLOW_ADDR")
+	if !ok {
+		return defaultAddr, nil
+	}
+	if _, _, err := net.SplitHostPort(v); err != nil {
+		return "", fmt.Errorf("METRICFLOW_ADDR=%q is not host:port "+
+			"(for every interface on port 9000, write :9000): %v", v, err)
+	}
+	return v, nil
 }
 
 // limiter bounds concurrent in-flight requests and refuses the excess.

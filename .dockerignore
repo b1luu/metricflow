@@ -1,0 +1,10 @@
+# Only the Go source is needed to build. Everything else would just slow the
+# build context down or, for .git, invalidate the layer cache on every commit.
+.git
+.github
+testdata
+*.md
+!README.md
+gremlins-report.json
+metricflow
+dist

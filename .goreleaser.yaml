@@ -1,0 +1,73 @@
+# GoReleaser configuration: what a tagged release builds and publishes.
+# Run by .github/workflows/release.yml when a v* tag is pushed. To try it
+# locally without publishing anything:
+#
+#   go run github.com/goreleaser/goreleaser/v2@v2.20.5 release --snapshot --clean
+version: 2
+
+project_name: metricflow
+
+before:
+  hooks:
+    - go test ./... -count=1
+
+builds:
+  - id: metricflow
+    main: .
+    binary: metricflow
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Tag }}
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+
+  # The load generator ships too: it is how a user checks their own
+  # deployment records exactly what it accepted (README, "Load testing").
+  - id: loadgen
+    main: ./cmd/loadgen
+    binary: metricflow-loadgen
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: git
+  sort: asc
+  groups:
+    - title: Features
+      regexp: '^feat(\(.+\))?!?:'
+      order: 0
+    - title: Fixes
+      regexp: '^fix(\(.+\))?!?:'
+      order: 1
+    - title: Other changes
+      order: 999
+  filters:
+    exclude:
+      - '^Merge '
+
+release:
+  # Drafts, so a person reads the notes and presses Publish. A release is the
+  # one thing here that cannot be quietly taken back once people download it.
+  draft: true

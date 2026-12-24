@@ -20,3 +20,6 @@ go.work.sum
 .DS_Store
 .idea/
 .vscode/
+
+# GoReleaser output
+dist/
