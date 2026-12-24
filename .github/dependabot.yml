@@ -1,0 +1,8 @@
+# The server has no Go dependencies to update, but the workflows pin action
+# versions, and those go stale.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
