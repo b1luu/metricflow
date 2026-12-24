@@ -311,6 +311,53 @@ func TestInFlightLimitFromTheEnvironment(t *testing.T) {
 	}
 }
 
+func TestListenAddrFromTheEnvironment(t *testing.T) {
+	cases := []struct {
+		name    string
+		set     bool
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset falls back to the default", want: defaultAddr},
+		{name: "every interface", set: true, value: ":9000", want: ":9000"},
+		{name: "one interface", set: true, value: "127.0.0.1:9000", want: "127.0.0.1:9000"},
+		{name: "IPv6", set: true, value: "[::1]:9000", want: "[::1]:9000"},
+		{name: "a name", set: true, value: "localhost:9000", want: "localhost:9000"},
+		{name: "any free port", set: true, value: ":0", want: ":0"},
+		// The mistake this check exists for: net.Listen would say "missing
+		// port in address" about a value that is nothing but a port.
+		{name: "a bare port", set: true, value: "9000", wantErr: true},
+		{name: "a bare host", set: true, value: "localhost", wantErr: true},
+		{name: "empty but set", set: true, value: "", wantErr: true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.set {
+				t.Setenv("METRICFLOW_ADDR", c.value)
+			}
+
+			got, err := listenAddr()
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("value %q was accepted as %q, want an error", c.value, got)
+				}
+				if !strings.Contains(err.Error(), "METRICFLOW_ADDR") {
+					t.Errorf("error %q does not name the variable to fix", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("value %q: %v", c.value, err)
+			}
+			if got != c.want {
+				t.Errorf("value %q gave %q, want %q", c.value, got, c.want)
+			}
+		})
+	}
+}
+
 // --- supervised background loops ---
 
 // The failure this prevents: an unrecovered panic in a bare goroutine takes
