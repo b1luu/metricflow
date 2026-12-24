@@ -155,7 +155,7 @@ const (
 // clockResolution measures the smallest change time.Now() can actually
 // observe, by spinning until it moves.
 //
-// This is not paranoia. On this development machine (Windows) the clock
+// This is not paranoia. On the Windows machine this was developed on, the clock
 // ticks every ~530µs, which is far coarser than a loopback request: over
 // half of them complete inside a single tick and are timed as exactly zero.
 // A report that prints "p50 0s" without saying so claims an impossibly fast

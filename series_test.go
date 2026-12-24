@@ -241,7 +241,7 @@ func TestSeriesForCopiesTheHistogram(t *testing.T) {
 // The same property under the race detector, which is the form the aliasing
 // bug would actually take: quantiles sort outside the shard lock, so a
 // shared histogram is a write racing a sort rather than merely a stale
-// number. CI runs this with -race (§22); this machine cannot.
+// number. CI runs this with -race (§22); the development machine cannot.
 func TestSeriesWhileTheStoreIsBeingWritten(t *testing.T) {
 	s := newStore()
 	now := time.Now()
