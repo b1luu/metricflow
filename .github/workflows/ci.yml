@@ -30,6 +30,14 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
 
+      # The server imports nothing outside the standard library, so this is
+      # mostly a check on the Go toolchain itself: a known vulnerability in
+      # net/http or crypto that a code path here actually reaches. Pinned,
+      # like gremlins in mutation.yml, so a new scanner release cannot turn
+      # a build red on its own.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
   test:
     runs-on: ubuntu-latest
     steps:
