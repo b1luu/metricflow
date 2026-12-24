@@ -3,6 +3,7 @@ package main
 import (
 	"context"       // shutdown deadline + signal-cancelled context
 	"errors"        // errors.As, to classify a read failure
+	"flag"          // -version, the one command-line flag
 	"fmt"           // formatted printing (stdout + http responses)
 	"io"            // io.ReadAll, to slurp the request body
 	"log"           // server lifecycle messages
@@ -1044,7 +1045,26 @@ func run(ctx context.Context, ln net.Listener) error {
 }
 
 func main() {
-	ln, err := net.Listen("tcp", ":8080")
+	// Everything else is configured through METRICFLOW_* variables; this is
+	// the one question worth answering without starting a server. Parsing
+	// flags at all also means a mistyped one is refused rather than ignored.
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println("metricflow", buildVersion())
+		return
+	}
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected argument %q; configuration is through METRICFLOW_* "+
+			"environment variables (see README)", flag.Arg(0))
+	}
+	log.Printf("metricflow %s", buildVersion())
+
+	addr, err := listenAddr()
+	if err != nil {
+		log.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
 	}
