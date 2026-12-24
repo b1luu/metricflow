@@ -1044,26 +1044,56 @@ func run(ctx context.Context, ln net.Listener) error {
 	return shutdownErr
 }
 
-func main() {
-	// Everything else is configured through METRICFLOW_* variables; this is
-	// the one question worth answering without starting a server. Parsing
-	// flags at all also means a mistyped one is refused rather than ignored.
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
+// commandLine decides, from the arguments (without the program name), whether
+// to start serving and on which address. It is everything main does before
+// it touches the network, split out because main itself is not under test
+// and this is the part with decisions in it.
+//
+// Everything else is configured through METRICFLOW_* variables; -version is
+// the one question worth answering without starting a server. Parsing flags
+// at all also means a mistyped one is refused rather than ignored.
+//
+// When serve is false the process should exit with code, having already
+// said why on stdout or stderr.
+func commandLine(args []string, stdout, stderr io.Writer) (addr string, serve bool, code int) {
+	fs := flag.NewFlagSet("metricflow", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	showVersion := fs.Bool("version", false, "print the version and exit")
+
+	if err := fs.Parse(args); err != nil {
+		// The flag package has already printed the problem and the usage.
+		// Asking for help is not a failure; anything else is a usage error,
+		// which is exit status 2 by convention.
+		if errors.Is(err, flag.ErrHelp) {
+			return "", false, 0
+		}
+		return "", false, 2
+	}
 	if *showVersion {
-		fmt.Println("metricflow", buildVersion())
-		return
+		fmt.Fprintln(stdout, "metricflow", buildVersion())
+		return "", false, 0
 	}
-	if flag.NArg() > 0 {
-		log.Fatalf("unexpected argument %q; configuration is through METRICFLOW_* "+
-			"environment variables (see README)", flag.Arg(0))
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected argument %q; configuration is through "+
+			"METRICFLOW_* environment variables (see README)\n", fs.Arg(0))
+		return "", false, 2
 	}
-	log.Printf("metricflow %s", buildVersion())
 
 	addr, err := listenAddr()
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(stderr, err)
+		return "", false, 1
 	}
+	return addr, true, 0
+}
+
+func main() {
+	addr, serve, code := commandLine(os.Args[1:], os.Stdout, os.Stderr)
+	if !serve {
+		os.Exit(code)
+	}
+	log.Printf("metricflow %s", buildVersion())
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
