@@ -1183,3 +1183,37 @@ jobs:
             sleep 0.2
           done
           echo "server did not exit within 20s of SIGTERM"; cat server.log; exit 1
+
+  # The release workflow only runs on a tag, so without this a Dockerfile
+  # that stopped building would be found at release time. Builds the image,
+  # starts it with a snapshot volume, and checks it serves, drains on stop
+  # and writes its snapshot as the unprivileged user it runs as.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: docker build --build-arg VERSION=ci -t metricflow:ci .
+
+      - name: the image reports the version it was built with
+        run: test "$(docker run --rm metricflow:ci -version)" = "metricflow ci"
+
+      - name: the container serves, and can write a snapshot as nonroot
+        run: |
+          docker run -d --name mf -p 8080:8080 -v mfdata:/data \
+            -e METRICFLOW_SNAPSHOT=/data/snap.bin metricflow:ci
+          for i in $(seq 1 50); do
+            if curl -sf localhost:8080/health > /dev/null; then
+              echo "up after ${i} attempts"; break
+            fi
+            sleep 0.2
+          done
+          curl -sf localhost:8080/health || { docker logs mf; exit 1; }
+
+          docker stop -t 15 mf
+          docker logs mf
+          # The failure this guards: Docker makes a VOLUME directory root's,
+          # and the server runs as nonroot, so it could not write a snapshot.
+          if ! docker logs mf 2>&1 | grep -q "wrote a final snapshot"; then
+            echo "the container did not write its final snapshot"; exit 1
+          fi
