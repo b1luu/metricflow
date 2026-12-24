@@ -9,6 +9,15 @@ and served back on demand.
 
 Standard library only (`net/http`), no database, no external services.
 
+## Install
+
+```
+go install github.com/b1luu/metricflow@latest
+```
+
+That puts a `metricflow` binary in `$(go env GOPATH)/bin`. Or build it from a
+clone, as below.
+
 ## Run
 
 ```
@@ -804,3 +813,13 @@ through concurrency, so a client within its share can still issue expensive
 queries back to back (§29); and listing
 metrics is still O(cardinality) even when the answer is bounded, because
 "which metrics exist" has no index behind it (§28).
+
+## Contributing
+
+Bug reports and pull requests are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately,
+as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+[Apache License 2.0](LICENSE).
