@@ -11,12 +11,36 @@ Standard library only (`net/http`), no database, no external services.
 
 ## Install
 
-```
-go install github.com/b1luu/metricflow@latest
-```
+Pick one:
 
-That puts a `metricflow` binary in `$(go env GOPATH)/bin`. Or build it from a
-clone, as below.
+- **A release binary** for Linux, macOS or Windows, from the
+  [releases page](https://github.com/b1luu/metricflow/releases). Each archive
+  also holds `metricflow-loadgen`, the load generator described below.
+- **A container image:**
+
+  ```
+  docker run -p 8080:8080 ghcr.io/b1luu/metricflow
+  ```
+
+  To keep aggregates across restarts, give it a volume and a snapshot path:
+
+  ```
+  docker run -p 8080:8080 -v metricflow-data:/data \
+    -e METRICFLOW_SNAPSHOT=/data/snap.bin ghcr.io/b1luu/metricflow
+  ```
+
+  The image runs as an unprivileged user with no shell, and stops cleanly on
+  `docker stop`.
+- **With Go:**
+
+  ```
+  go install github.com/b1luu/metricflow@latest
+  ```
+
+  That puts a `metricflow` binary in `$(go env GOPATH)/bin`.
+
+Or build it from a clone, as below. `metricflow -version` says which version
+you have.
 
 ## Run
 
@@ -36,8 +60,23 @@ go build -o metricflow .
 ./metricflow
 ```
 
-Listens on `:8080`. `Ctrl-C` (or `SIGTERM`) drains in-flight requests, then
-exits; a second `Ctrl-C` kills immediately.
+Listens on `:8080`; set `METRICFLOW_ADDR` to change it. `Ctrl-C` (or
+`SIGTERM`) drains in-flight requests, then exits; a second `Ctrl-C` kills
+immediately.
+
+## Configuration
+
+Everything is set through environment variables, and every one is optional. A
+value that is set but invalid **stops startup** with a message naming the
+variable. It is never quietly replaced with the default.
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `METRICFLOW_ADDR` | `:8080` | Address to listen on, as `host:port`. `127.0.0.1:9000` for one interface, `:9000` for all. |
+| `METRICFLOW_SNAPSHOT` | off | File to save aggregates to every 10s and restore from at startup. See [Surviving a restart](#surviving-a-restart). |
+| `METRICFLOW_RULES` | built-in rules | JSON file of alert rules, re-read on `SIGHUP`. See [Endpoints](#endpoints). |
+| `METRICFLOW_MAX_INFLIGHT` | `256` | Requests handled at once before the rest are refused with `503`. See [Overload](#overload). |
+| `METRICFLOW_MAX_METRICS` | `32768` | Distinct metric names the store holds. See [Cardinality](#cardinality). |
 
 ## Endpoints
 
@@ -717,15 +756,24 @@ two runs of anything that touches a lock:
 go test -run XXX -bench BenchmarkStatsUnderIngest -benchtime 2s -count=5 .
 ```
 
-CI runs six jobs on every push: `check` (vet and gofmt), `test` (the suite,
-the race detector, and a 45-second fuzz run against `encoding/json` whose
-findings are kept as a corpus), `e2e` (starts the server, drives it with
-`loadgen`, and checks a clean `SIGTERM` shutdown), `overload` (proves the
-shedding path on a deliberately tiny in-flight limit), `persistence` (kills a
-server, restarts it, and checks every number came back — then damages the
-snapshot and checks the fallback), and `querybudget` (fills a store with
-thousands of metrics, then proves a client hammering `/stats` is cut off
-while a quiet one beside it is not).
+CI runs these jobs on every push:
+
+- `check`: gofmt, vet, a build, and `govulncheck` for known vulnerabilities
+  this code reaches.
+- `test`: the suite, the race detector, and a 45-second fuzz run against
+  `encoding/json`. Anything the fuzzer finds is kept as a corpus.
+- `e2e`: starts the server, drives it with `loadgen`, and checks a clean
+  `SIGTERM` shutdown.
+- `overload`: proves the shedding path on a deliberately tiny in-flight limit.
+- `persistence`: kills a server, restarts it and checks every number came
+  back, then damages the snapshot and checks the fallback.
+- `querybudget`: fills a store with thousands of metrics, then proves a
+  client hammering `/stats` is cut off while a quiet one beside it is not.
+- `rulereload`: checks that `SIGHUP` re-reads the rules file.
+- `cardinality`: runs a server with its own `METRICFLOW_MAX_METRICS`, and
+  checks that a bad value stops startup.
+- `docker`: builds the image, runs it with a snapshot volume, and checks it
+  serves and writes its snapshot on `docker stop`.
 
 ## Mutation testing
 
