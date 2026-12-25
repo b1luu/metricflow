@@ -188,7 +188,8 @@ see where the next event starts.
 
 `accepted` and `rejected` are accurate on **every** status this endpoint
 returns, not just `200`. If a batch is cut short — by the 1 MiB body cap, the
-10 000 event cap, or malformed JSON that the parser cannot resync past — the
+10 000 event cap, a body that stops arriving (`408`, and safe to resend from
+there), or malformed JSON that the parser cannot resync past — the
 events before the break stay applied and the reply says how far it got in a
 `fatal` field. That is what lets a client know exactly what to resend, and it
 keeps the invariant the rest of the project holds: the events the server says
@@ -276,6 +277,10 @@ restart.
 - To change the key, stop the server, move or delete **both** `snap.bin` and
   `snap.bin.prev`, then start it again. This loses the saved window, up to 60
   seconds.
+
+**If the clock has gone back** since the snapshot was written, buckets dated
+more than 10 seconds ahead are dropped with a warning. They would otherwise
+count as recent in every query until the clock caught up.
 
 **Upgrading from a v2 snapshot** keeps its data. v2 has no key, so metrics
 move between shards once, and a nearly full store can drop some on that first

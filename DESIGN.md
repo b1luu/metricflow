@@ -208,6 +208,8 @@ are checked in so you can measure them yourself.
 
 - [49. Five promises the code did not keep](#49-five-promises-the-code-did-not-keep)  
   Reading the documentation as a list of claims and testing each one found five that were false, all on ordinary paths and all behind a passing test suite.
+- [50. Six edges where time, size or order was assumed](#50-six-edges-where-time-size-or-order-was-assumed)  
+  Clocks go backwards, bytes arrive in dribbles, and a reload can land in the middle of anything; each of these was assumed not to happen somewhere, and each now has a test that makes it happen.
 ## Design choices
 
 ### 1. Store the conclusion, not the events
@@ -2040,9 +2042,9 @@ become a string because the store keeps it as a map key.
 so a batch decodes in constant memory however long it runs, and `json.Decoder`
 was providing that. `eventReader` replaces it: a buffer, a parse, and a refill
 when `parseEvent` reports the value is only a prefix so far. A value split
-across two reads is re-parsed from its start, which is cheap and happens at
-most once per refill, where a resumable parser would complicate every function
-in the file to save nothing measurable.
+across two reads is re-parsed from its start, where a resumable parser would
+complicate every function in the file. That used to happen on every refill,
+which is cheap for two reads and was not for four thousand; §50 bounds it.
 
 It is **not line-based**, which was the tempting simplification. §25 documented
 and tested that events may be separated by any whitespace — pretty-printed, or
@@ -3762,6 +3764,63 @@ read endpoints now answer 400.
 - *Unknown parameters are still ignored.* `?windw=30s` is a typo rather than a
   string that cannot be read, and refusing it would break callers that add
   their own, such as cache busters.
+
+### 50. Six edges where time, size or order was assumed
+
+> **In one line:** Clocks go backwards, bytes arrive in dribbles, and a reload
+> can land in the middle of anything; each of these was assumed not to happen
+> somewhere, and each now has a test that makes it happen.
+
+§49 was about ordinary paths. These need something unusual, which is why they
+are smaller, and why no test had arranged them.
+
+**A split event was re-parsed on every read.** §30 called that cheap because it
+happens once per refill. It is, until one large event arrives in many refills:
+a 1 MiB event in 256-byte segments cost 2.24 s of CPU against 0.01 s sent
+whole, on a Linux cloud VM. The reader now parses again only when that could
+change the answer: when the object has closed, when the stream has ended, or
+when the bytes in hand have doubled. Finding the close is a bracket count that
+visits each byte once and never judges the input, so what is accepted is still
+decided by one parser. Doubling is there to report a syntax error promptly
+when no close is coming. An event is still handed over when its last byte
+arrives. The test counts bytes parsed rather than seconds.
+
+**A restore accepted the future.** Ingest refuses a `ts` more than one
+`bucketWidth` ahead because it would stay visible until the clock caught up
+(§16). Restore had no such check, so a snapshot written while the clock was a
+day fast put its last values into every query for a day. It now applies the
+same limit, and warns, because it means the clock has moved.
+
+**Budgets stuck when the clock went back.** Epochs only moved forward, so that
+a late request could not wipe the current count. After a six-hour correction, a
+client that had spent its budget was refused for six hours. A reading more than
+one window behind is now taken as the clock having moved: longer than any
+request can be late, and the most a step can now cost.
+
+**A reload could hand a rule its predecessor's verdict.** A pass finishes on
+the rules it started with (§44) and wrote its result by *name*. A rule edited
+under it inherited the old version's state, so one that now needed to hold
+`for` an hour could start out firing. A state now records which rule it is
+about, and a result for any other is dropped.
+
+**A misplaced bracket hid rules.** `dec.More()` reports whether a *list*
+continues, so a stray `]` or `}` after the top-level list read as the end of
+one, and every rule behind it was dropped. The loader now reads on and requires
+the end of the file.
+
+**A batch read timeout was called malformed JSON.** That is a 400, which tells
+a client the data was bad and not to resend it, and the message quoted the
+socket's addresses. It is now a 408, as `/ingest` already answered (§26).
+
+**What this deliberately does not do.**
+
+- *Buckets already in memory are not dropped when a running server's clock goes
+  back.* They stay visible until the clock catches up. The sweeper could remove
+  them, but it runs on a tick that may be late, and a late tick would then
+  delete events the server had just accepted. Exactness is the promise that
+  matters more; a restart clears them.
+- *A rules file holding `null` still loads as no rules,* with the same warning
+  as an empty list.
 
 ## Testing
 
