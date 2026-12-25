@@ -2077,3 +2077,57 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 		})
 	}
 }
+
+// Write and restore have to agree about size. A snapshot restore would refuse
+// used to be written anyway, with a fresh age and no failures, over the last
+// one that could be read (§49).
+func TestASnapshotTooLargeToRestoreIsNotWritten(t *testing.T) {
+	now := time.Now()
+	s := newStore()
+	add := func(name string) {
+		if err := s.record(now, Event{Name: name, Value: 1, TS: now.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("a")
+
+	sn := newSnapshotter(s, filepath.Join(t.TempDir(), "snap.bin"))
+	if sn.maxBytes != maxSnapshotBytes {
+		t.Fatalf("write allows %d bytes, restore %d", sn.maxBytes, maxSnapshotBytes)
+	}
+
+	// Exactly at the limit is allowed, as it is on the way back in.
+	sn.maxBytes = len(s.snapshot(now))
+	for i := 0; i < 2; i++ {
+		if err := sn.write(now); err != nil {
+			t.Fatalf("a snapshot of exactly the limit: %v", err)
+		}
+	}
+
+	add("b")
+	later := now.Add(time.Second)
+	if err := sn.write(later); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("err = %v, want errSnapshotTooLarge", err)
+	}
+	if age, _, failures, _ := sn.stats(later); failures != 1 || age != time.Second {
+		t.Errorf("failures %d, age %s; want 1 and 1s, so an alert can see it", failures, age)
+	}
+
+	// Both generations are untouched, and nothing was left beside them.
+	entries, err := os.ReadDir(filepath.Dir(sn.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("the directory holds %v, want the two generations", entries)
+	}
+	for _, p := range []string{sn.path, sn.prev()} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := decodeSnapshot(data); err != nil || len(got) != 1 {
+			t.Errorf("%s: %d metrics, %v; want the one it held", p, len(got), err)
+		}
+	}
+}
