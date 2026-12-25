@@ -1213,3 +1213,55 @@ func TestAlertsEmptyAndFilteredScansStillCost(t *testing.T) {
 		}
 	})
 }
+
+// A pass that was already running when the rules were reloaded finishes on
+// the rules it started with (§44). Its verdict on the old version of a rule
+// must not become the state of the new one, which would start out firing
+// without ever having held For.
+func TestAReloadDuringAPassDoesNotInheritTheOldVerdict(t *testing.T) {
+	now := time.Now()
+	s := newStore()
+	if err := s.record(now, Event{Name: "m", Value: 10, TS: now.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	old := Rule{Name: "r", Metric: "m", Stat: StatMax, Op: OpGT, Value: 1}
+	same := Rule{Name: "same", Metric: "m", Stat: StatMax, Op: OpGT, Value: 1}
+	a, err := newAlerter(now, s, []Rule{old, same})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := old
+	edited.For = time.Hour
+
+	// Holding the metric's shard stops the pass after it has taken its copy
+	// of the rules, which is where a reload has to land to matter.
+	sh := s.shardFor("m")
+	sh.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.evaluateAll(now)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	err = a.SetRules(now, []Rule{edited, same})
+	sh.mu.Unlock()
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	states := func() map[string]State {
+		out := map[string]State{}
+		for _, st := range a.Snapshot() {
+			out[st.Rule] = st.State
+		}
+		return out
+	}
+	if got := states(); got["r"] != StateNoData || got["same"] != StateFiring {
+		t.Errorf("after the pass: %v; want the edited rule untouched and the unchanged one firing", got)
+	}
+	a.evaluateAll(now.Add(evalInterval))
+	if got := states(); got["r"] != StatePending {
+		t.Errorf("the edited rule is %s, want pending until it has held for an hour", got["r"])
+	}
+}
