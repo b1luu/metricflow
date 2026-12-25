@@ -960,6 +960,27 @@ func TestHowABodyIsSplitDoesNotChangeTheAnswer(t *testing.T) {
 	}
 }
 
+// A syntax error in an event that never closes is reported once the bytes in
+// hand have doubled since the last attempt, not when the body ends: otherwise
+// a client is left uploading a megabyte that was lost at byte 100.
+func TestASyntaxErrorIsReportedWithoutWaitingForAClose(t *testing.T) {
+	const read = 64
+	body := `{"pad":"` + strings.Repeat("a", 90) + `" oops` + strings.Repeat("a", 1<<20)
+	src := &chunkReader{s: body, n: read}
+	er := newEventReader(src)
+	defer er.release()
+
+	// The first read is a valid prefix, and the mistake is in the second.
+	var ev Event
+	err := er.next(&ev)
+	if err == nil || err == io.EOF || err == io.ErrUnexpectedEOF {
+		t.Fatalf("err = %v, want a syntax error", err)
+	}
+	if got := len(body) - len(src.s); got != 2*read {
+		t.Errorf("reported after %d bytes, want %d", got, 2*read)
+	}
+}
+
 // An event is handed over when its last byte arrives, not when something
 // after it does: a client streaming one event at a time is waiting on nothing.
 func TestACompletedEventIsNotHeldBack(t *testing.T) {

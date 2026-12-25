@@ -1021,19 +1021,19 @@ func (er *eventReader) nextName(ev *Event, name *[]byte) error {
 		tried int // bytes in hand at the last attempt; 0 before the first
 	)
 	for {
-		if tried == 0 {
-			// Consumed rather than left for the parser to step over, or a
-			// long run of blanks would be stepped over again on every read.
-			er.skipSpace()
-		}
+		// Consumed rather than left for the parser to step over, or a long
+		// run of blanks would be stepped over again on every read. Once the
+		// value has begun this finds nothing to do.
+		er.skipSpace()
 
 		// Parsing again is worth it when the value has closed, or the stream
 		// has ended and this is all there will be. Doubling is the third
 		// case: it finds a syntax error without waiting for a close that may
 		// never come, and because each attempt is at least twice the last,
-		// they all add up to a small multiple of the final size.
+		// they all add up to a small multiple of the final size. With tried
+		// at 0 nothing is deferred, so there is always a first attempt.
 		have := er.end - er.pos
-		if tried > 0 && have < 2*tried && er.err == nil && !end.found(er.buf[er.pos:er.end]) {
+		if have < 2*tried && er.err == nil && !end.found(er.buf[er.pos:er.end]) {
 			if err := er.fill(); err != nil {
 				return err
 			}
@@ -1096,9 +1096,10 @@ type valueEnd struct {
 }
 
 // found reports whether the value starting at b[0] has closed. b must be the
-// same value each time, with any new bytes at the end.
+// same value each time, with any new bytes at the end, and never empty: it is
+// asked only about a value that has already been tried once.
 func (v *valueEnd) found(b []byte) bool {
-	if len(b) > 0 && b[0] != '{' {
+	if b[0] != '{' {
 		return true // a null or a mistake: a few bytes, not worth deferring
 	}
 	for ; v.at < len(b); v.at++ {
