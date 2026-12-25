@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 )
@@ -209,6 +210,13 @@ func describeStreamFailure(err error, index int) (string, int) {
 	if errors.As(err, &tooBig) || errors.Is(err, errEventTooLarge) {
 		return fmt.Sprintf("body exceeded %d bytes at event %d; "+
 			"everything before this point was applied", maxBatchBody, index), http.StatusRequestEntityTooLarge
+	}
+	// A body that stopped arriving is not a body that was wrong. Calling it
+	// malformed told the client never to resend it, and quoted the socket's
+	// addresses back. /ingest gives the same answer for the same failure.
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Sprintf("timed out reading the body at event %d; "+
+			"everything before this point was applied", index), http.StatusRequestTimeout
 	}
 	return fmt.Sprintf("malformed JSON at event %d (%v); the rest of the "+
 		"body could not be read, everything before it was applied",

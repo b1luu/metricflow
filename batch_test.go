@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -599,5 +601,49 @@ func TestBatchMistypedEventSurvivesEverySplit(t *testing.T) {
 	}
 	if err := r.next(&ev); err != nil || ev.Name != "b" || ev.TS != 6 {
 		t.Fatalf("second event: %+v, %v", ev, err)
+	}
+}
+
+// A body that stops arriving is the network's failure. Reported as malformed
+// JSON it told a client never to resend good data, and it carried the
+// socket's addresses (§50). /ingest already answered 408.
+func TestBatchReadTimeoutIsNotMalformedJSON(t *testing.T) {
+	s := newStore()
+	a, err := newAlerter(time.Now(), s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(routes(s, a, newLimiter(maxInFlight), newClients()))
+	srv.Config.ReadTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	fmt.Fprintf(conn, "POST /ingest/batch HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n"+
+		`{"name":"cpu.load","value":1,"ts":%d}`+"\n"+`{"name":`, time.Now().UnixMilli())
+
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var resp BatchResponse
+	if err := json.NewDecoder(res.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusRequestTimeout {
+		t.Errorf("status = %d, want 408", res.StatusCode)
+	}
+	if resp.Accepted != 1 {
+		t.Errorf("accepted = %d, want the 1 event that arrived", resp.Accepted)
+	}
+	if !strings.Contains(resp.Fatal, "timed out reading the body at event 1") ||
+		strings.Contains(resp.Fatal, "127.0.0.1") {
+		t.Errorf("fatal = %q, want a timeout at event 1 and no addresses", resp.Fatal)
 	}
 }
