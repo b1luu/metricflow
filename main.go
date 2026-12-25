@@ -1087,6 +1087,19 @@ func commandLine(args []string, stdout, stderr io.Writer) (addr string, serve bo
 	return addr, true, 0
 }
 
+// shutdownSignal returns a context cancelled by the first Ctrl-C or SIGTERM,
+// after which a second one kills the process immediately.
+//
+// The second half needs stop to run as soon as the first signal lands.
+// NotifyContext keeps catching signals until stop is called, even once its
+// context is done, so deferring stop to the end of main - which is all this
+// used to do - swallowed every further Ctrl-C for the whole drain (§15).
+func shutdownSignal(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
+}
+
 func main() {
 	addr, serve, code := commandLine(os.Args[1:], os.Stdout, os.Stderr)
 	if !serve {
@@ -1099,9 +1112,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// ctx is cancelled on the first Ctrl-C / SIGTERM; stop() then restores
-	// default handling so a second Ctrl-C kills immediately.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdownSignal(context.Background())
 	defer stop()
 
 	if err := run(ctx, ln); err != nil {
