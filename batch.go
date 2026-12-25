@@ -121,7 +121,7 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, io.EOF) {
 			break // clean end of the batch
 		}
-		if err != nil {
+		if err != nil && !isFieldError(err) {
 			resp.Fatal, status = describeStreamFailure(err, index)
 			break
 		}
@@ -141,7 +141,11 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		if err := s.admitForName(now, c, name, ev); err != nil {
+		// A mistyped field and a broken contract cost the same: this event.
+		if err == nil {
+			err = s.admitForName(now, c, name, ev)
+		}
+		if err != nil {
 			resp.Rejected++
 			mayRetry := retryableIngestError(err)
 			if mayRetry {
