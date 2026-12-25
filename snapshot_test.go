@@ -2199,3 +2199,34 @@ func TestShutdownSavesBeforeTheDrainFinishes(t *testing.T) {
 		t.Error("the final snapshot lost what the first one had")
 	}
 }
+
+// A snapshot written while the clock was fast holds buckets from the future.
+// Ingest refuses such data because it stays visible until the clock catches
+// up (§16), and restore has to refuse it for the same reason (§50).
+func TestLoadDropsBucketsFromTheFuture(t *testing.T) {
+	now := time.Now()
+	agg := func(n int) *Agg { return &Agg{Count: n, Sum: float64(n), Min: 1, Max: 1} }
+	grid := func(d time.Duration) int64 { return now.Add(d).Truncate(bucketWidth).Unix() }
+
+	metrics := []snapshotMetric{
+		{"all.future", map[int64]*Agg{grid(24 * time.Hour): agg(1)}},
+		{"mixed", map[int64]*Agg{grid(0): agg(2), grid(time.Hour): agg(4)}},
+		// The far edge of what ingest accepts, which must survive.
+		{"skewed", map[int64]*Agg{grid(bucketWidth): agg(8)}},
+		{"just.past", map[int64]*Agg{grid(2 * bucketWidth): agg(16)}},
+		{"stale", map[int64]*Agg{grid(-2 * window): agg(32)}},
+	}
+
+	s := newStore()
+	res := s.load(metrics, now)
+	if want := (loadResult{loaded: 2, buckets: 2, future: 3, stale: 1}); res != want {
+		t.Errorf("load = %+v, want %+v", res, want)
+	}
+	for name, want := range map[string]int{
+		"all.future": 0, "mixed": 2, "skewed": 8, "just.past": 0, "stale": 0,
+	} {
+		if got, _ := mergeAll(s, name); got.Count != want {
+			t.Errorf("%s: %d events restored, want %d", name, got.Count, want)
+		}
+	}
+}

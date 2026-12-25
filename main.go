@@ -845,6 +845,10 @@ func run(ctx context.Context, ln net.Listener) error {
 			log.Printf("restored %d metrics (%d buckets) from %s; "+
 				"dropped: %d stale, %d over cap, %d reserved",
 				res.loaded, res.buckets, res.from, res.stale, res.overCap, res.reserved)
+			if res.future > 0 {
+				log.Printf("WARNING: %d metrics held data dated after now, which was not "+
+					"restored; the clock has gone back since the snapshot was written", res.future)
+			}
 			if res.overCap > 0 {
 				// Unlike a stale metric, this one may still be in use, and
 				// its events are refused for as long as its shard is full.

@@ -481,6 +481,11 @@ type loadResult struct {
 	loaded  int
 	buckets int
 
+	// future counts metrics that lost buckets dated after now. Apart from
+	// the reasons below, because such a metric may still have been loaded
+	// with the buckets it had left.
+	future int
+
 	stale    int
 	overCap  int
 	reserved int
@@ -496,17 +501,33 @@ func (s *Store) load(metrics []snapshotMetric, now time.Time) loadResult {
 	var res loadResult
 	cutoff := windowStart(now, window)
 
+	// The far edge of what ingest accepts (§16), so nothing the server could
+	// have taken a moment ago is turned away. Past it, the clock has gone
+	// back since the file was written. Nothing would evict such a bucket
+	// until the clock caught up, and every query until then would count it
+	// as recent.
+	latest := now.Add(bucketWidth).Unix()
+
 	for _, m := range metrics {
 		// A snapshot from long enough ago is entirely stale, which is not
 		// an error - it is what retention means.
 		live := make(map[int64]*Agg, len(m.buckets))
+		future := false
 		for key, a := range m.buckets {
-			if key >= cutoff {
+			switch {
+			case key > latest:
+				future = true
+			case key >= cutoff:
 				live[key] = a
 			}
 		}
+		if future {
+			res.future++
+		}
 		if len(live) == 0 {
-			res.stale++
+			if !future {
+				res.stale++
+			}
 			continue
 		}
 		// The reserved namespace is never written, so a file containing it
