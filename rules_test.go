@@ -410,3 +410,19 @@ func TestReloadsAreCounted(t *testing.T) {
 		}
 	}
 }
+
+// A bracket in the wrong place ends the list early, and everything after it
+// used to be ignored: a rule that is in the file and is never evaluated (§50).
+func TestARulesFileThatContinuesPastItsListIsRefused(t *testing.T) {
+	const rule = `{"name":"a","metric":"m","stat":"avg","op":">","value":1}`
+	for _, tail := range []string{"]", "}", " ] ", "] [", "}, " + rule + "]", "], " + rule, "\x00"} {
+		if _, err := loadRules(writeRules(t, "["+rule+"]"+tail)); err == nil {
+			t.Errorf("a list followed by %q was accepted", tail)
+		}
+	}
+	for _, tail := range []string{"", "\n", " \t\r\n"} {
+		if _, err := loadRules(writeRules(t, "["+rule+"]"+tail)); err != nil {
+			t.Errorf("a list followed by %q: %v", tail, err)
+		}
+	}
+}

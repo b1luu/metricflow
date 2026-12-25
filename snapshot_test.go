@@ -2014,11 +2014,13 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		live   int // metrics on one shard, under a cap of 2
+		future int // metrics dated after now
 		want   string
 		warned bool
 	}{
-		{"all fit", 2, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
-		{"some over the cap", 5, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 3 over cap, 0 reserved", true},
+		{"all fit", 2, 0, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
+		{"some over the cap", 5, 0, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 3 over cap, 0 reserved", true},
+		{"some from the future", 2, 3, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("METRICFLOW_MAX_METRICS", fmt.Sprint(2*shardCount))
@@ -2036,6 +2038,10 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 				if err := src.record(now, Event{Name: name, Value: 1, TS: now.UnixMilli()}); err != nil {
 					t.Fatal(err)
 				}
+			}
+			for i := range tc.future {
+				seedBucket(src, fmt.Sprintf("future.%d", i), now.Add(time.Hour).Truncate(bucketWidth).Unix(),
+					&Agg{Count: 1, Sum: 1, Min: 1, Max: 1})
 			}
 			if err := os.WriteFile(path, src.snapshot(then), 0o600); err != nil {
 				t.Fatal(err)
@@ -2062,6 +2068,16 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 				tc.warned && !strings.Contains(got, warning) {
 				t.Errorf("over-cap warning wanted = %v; log:\n%s", tc.warned, got)
 			}
+			warning = fmt.Sprintf("WARNING: %d metrics held data dated after now", tc.future)
+			if strings.Contains(got, "dated after now") != (tc.future > 0) ||
+				tc.future > 0 && !strings.Contains(got, warning) {
+				t.Errorf("want a warning for %d future metrics; log:\n%s", tc.future, got)
+			}
+
+			// The server stopped cleanly, and must not say otherwise.
+			if strings.Contains(got, "snapshot at shutdown failed") {
+				t.Errorf("a successful shutdown snapshot was logged as failed:\n%s", got)
+			}
 
 			// No log line may contain the key, in hex or as numbers.
 			key := src.key.bytes()
@@ -2075,5 +2091,158 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Write and restore have to agree about size. A snapshot restore would refuse
+// used to be written anyway, with a fresh age and no failures, over the last
+// one that could be read (§49).
+func TestASnapshotTooLargeToRestoreIsNotWritten(t *testing.T) {
+	now := time.Now()
+	s := newStore()
+	add := func(name string) {
+		if err := s.record(now, Event{Name: name, Value: 1, TS: now.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("a")
+
+	sn := newSnapshotter(s, filepath.Join(t.TempDir(), "snap.bin"))
+	if sn.maxBytes != maxSnapshotBytes {
+		t.Fatalf("write allows %d bytes, restore %d", sn.maxBytes, maxSnapshotBytes)
+	}
+
+	// Exactly at the limit is allowed, as it is on the way back in.
+	sn.maxBytes = len(s.snapshot(now))
+	for i := 0; i < 2; i++ {
+		if err := sn.write(now); err != nil {
+			t.Fatalf("a snapshot of exactly the limit: %v", err)
+		}
+	}
+
+	add("b")
+	later := now.Add(time.Second)
+	if err := sn.write(later); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("err = %v, want errSnapshotTooLarge", err)
+	}
+	if age, _, failures, _ := sn.stats(later); failures != 1 || age != time.Second {
+		t.Errorf("failures %d, age %s; want 1 and 1s, so an alert can see it", failures, age)
+	}
+
+	// Both generations are untouched, and nothing was left beside them.
+	entries, err := os.ReadDir(filepath.Dir(sn.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("the directory holds %v, want the two generations", entries)
+	}
+	for _, p := range []string{sn.path, sn.prev()} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := decodeSnapshot(data); err != nil || len(got) != 1 {
+			t.Errorf("%s: %d metrics, %v; want the one it held", p, len(got), err)
+		}
+	}
+}
+
+// `docker stop` kills after ten seconds, and one slow upload can hold the
+// drain for longer. What was accepted before the signal has to reach the disk
+// without waiting for that (§49).
+func TestShutdownSavesBeforeTheDrainFinishes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	addr, stop := runUntil(t, path)
+	postEvent(t, addr, "early", 1)
+
+	// An upload that never finishes on its own. The accepted event in it
+	// proves the handler is running rather than still queued.
+	slow, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	event := fmt.Sprintf(`{"name":"slow","value":1,"ts":%d}`+"\n", time.Now().UnixMilli())
+	fmt.Fprintf(slow, "POST /ingest/batch HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s",
+		len(event)+1, event)
+	deadline := time.Now().Add(10 * time.Second)
+	for fetchStats(t, addr, "?name=slow").Matched == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the slow upload was never read")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+
+	saved := func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false // between the two renames
+		}
+		metrics, _, err := decodeSnapshot(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range metrics {
+			if m.name == "early" {
+				return true
+			}
+		}
+		return false
+	}
+	// Well inside the periodic interval, so only shutdown can have written it.
+	for deadline = time.Now().Add(5 * time.Second); !saved(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the event was not on disk while the drain was still waiting")
+		}
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("run returned (%v) with the upload open; this proved nothing about the drain", err)
+	default:
+	}
+
+	// Let the upload finish: the drain ends cleanly, and the final snapshot
+	// still runs after it.
+	fmt.Fprint(slow, "\n")
+	if err := <-stopped; err != nil {
+		t.Errorf("shutdown: %v", err)
+	}
+	if !saved() {
+		t.Error("the final snapshot lost what the first one had")
+	}
+}
+
+// A snapshot written while the clock was fast holds buckets from the future.
+// Ingest refuses such data because it stays visible until the clock catches
+// up (§16), and restore has to refuse it for the same reason (§50).
+func TestLoadDropsBucketsFromTheFuture(t *testing.T) {
+	now := time.Now()
+	agg := func(n int) *Agg { return &Agg{Count: n, Sum: float64(n), Min: 1, Max: 1} }
+	grid := func(d time.Duration) int64 { return now.Add(d).Truncate(bucketWidth).Unix() }
+
+	metrics := []snapshotMetric{
+		{"all.future", map[int64]*Agg{grid(24 * time.Hour): agg(1)}},
+		{"mixed", map[int64]*Agg{grid(0): agg(2), grid(time.Hour): agg(4)}},
+		// The far edge of what ingest accepts, which must survive.
+		{"skewed", map[int64]*Agg{grid(bucketWidth): agg(8)}},
+		{"just.past", map[int64]*Agg{grid(2 * bucketWidth): agg(16)}},
+		{"stale", map[int64]*Agg{grid(-2 * window): agg(32)}},
+	}
+
+	s := newStore()
+	res := s.load(metrics, now)
+	if want := (loadResult{loaded: 2, buckets: 2, future: 3, stale: 1}); res != want {
+		t.Errorf("load = %+v, want %+v", res, want)
+	}
+	for name, want := range map[string]int{
+		"all.future": 0, "mixed": 2, "skewed": 8, "just.past": 0, "stale": 0,
+	} {
+		if got, _ := mergeAll(s, name); got.Count != want {
+			t.Errorf("%s: %d events restored, want %d", name, got.Count, want)
+		}
 	}
 }

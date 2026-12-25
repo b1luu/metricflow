@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -510,5 +512,138 @@ func TestBatchSlowStreamingRefreshesNowPerRead(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK || resp.Accepted != 2 || resp.Rejected != 0 {
 		t.Errorf("slow stream: status=%d resp=%+v, want 200 with 2 accepted", rec.Code, resp)
+	}
+}
+
+// A value of the wrong type is valid JSON, so the reader knows exactly where
+// the next event starts and has no reason to give up on the batch (§49). One
+// producer sending "value":"1" used to cost every event behind it.
+func TestBatchAMistypedFieldCostsOnlyItself(t *testing.T) {
+	ms := time.Now().UnixMilli()
+	good := fmt.Sprintf(`{"name":"cpu.load","value":1,"ts":%d}`, ms)
+
+	cases := []struct {
+		name, event, want string
+	}{
+		{"string value", fmt.Sprintf(`{"name":"cpu.load","value":"1","ts":%d}`, ms), "value must be a number"},
+		{"object value", fmt.Sprintf(`{"name":"cpu.load","value":{"a":[1,"}"]},"ts":%d}`, ms), "value must be a number"},
+		{"value past float64", fmt.Sprintf(`{"name":"cpu.load","value":1e999,"ts":%d}`, ms), "value is out of range"},
+		{"number name", fmt.Sprintf(`{"name":7,"value":1,"ts":%d}`, ms), "name must be a string"},
+		{"string ts", `{"name":"cpu.load","value":1,"ts":"now"}`, "ts must be an integer"},
+		{"fractional ts", fmt.Sprintf(`{"name":"cpu.load","value":1,"ts":%d.5}`, ms), "ts must be an integer"},
+		{"ts past int64", `{"name":"cpu.load","value":1,"ts":99999999999999999999}`, "ts must be an integer"},
+		{"the first of two is named", `{"name":7,"value":true,"ts":1}`, "name must be a string"},
+		{"a later valid duplicate does not excuse it",
+			fmt.Sprintf(`{"name":"cpu.load","value":"1","value":1,"ts":%d}`, ms), "value must be a number"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStore()
+			rec, resp := postBatch(t, s, good+"\n"+c.event+"\n"+good+"\n"+good+"\n")
+
+			if rec.Code != http.StatusOK || resp.Fatal != "" {
+				t.Errorf("status %d, fatal %q; want 200 and none", rec.Code, resp.Fatal)
+			}
+			if resp.Accepted != 3 || resp.Rejected != 1 {
+				t.Errorf("accepted %d, rejected %d; want 3 and 1", resp.Accepted, resp.Rejected)
+			}
+			if len(resp.Errors) != 1 || resp.Errors[0].Index != 1 ||
+				!strings.Contains(resp.Errors[0].Error, c.want) || resp.Errors[0].Retryable {
+				t.Errorf("errors = %+v, want a permanent %q at index 1", resp.Errors, c.want)
+			}
+			if got, _ := mergeAll(s, "cpu.load"); got.Count != 3 {
+				t.Errorf("recorded %d events, the reply claimed 3", got.Count)
+			}
+		})
+	}
+}
+
+// The other side of the line: broken syntax after a mistyped field is still
+// broken syntax, and there is nothing sound to resume from.
+func TestBatchSyntaxErrorAfterAMistypedFieldIsStillFatal(t *testing.T) {
+	good := fmt.Sprintf(`{"name":"cpu.load","value":1,"ts":%d}`, time.Now().UnixMilli())
+
+	for _, broken := range []string{
+		`{"name":7,"value":}`,
+		`{"name":7 "value":1}`,
+		`{"value":[1,]}`,
+		`{"ts":nope}`,
+		`{"value":-x}`,
+	} {
+		rec, resp := postBatch(t, newStore(), good+"\n"+broken+"\n"+good+"\n")
+		if rec.Code != http.StatusBadRequest || resp.Accepted != 1 || resp.Rejected != 0 ||
+			!strings.Contains(resp.Fatal, "malformed JSON at event 1") {
+			t.Errorf("%s: status %d, %+v; want the stream to stop at event 1", broken, rec.Code, resp)
+		}
+	}
+}
+
+// Mistyped events count toward the cap like any other, or a batch could make
+// the server parse without bound in the unit the cap is measured in.
+func TestBatchMistypedEventsCountTowardTheCap(t *testing.T) {
+	body := strings.Repeat(`{"ts":""}`+"\n", maxBatchEvents+1)
+	rec, resp := postBatch(t, newStore(), body)
+	if rec.Code != http.StatusRequestEntityTooLarge || resp.Rejected != maxBatchEvents {
+		t.Errorf("status %d, rejected %d; want 413 and %d", rec.Code, resp.Rejected, maxBatchEvents)
+	}
+}
+
+// An event split across reads is re-parsed from its start, and must land in
+// the same place whichever byte the split falls on.
+func TestBatchMistypedEventSurvivesEverySplit(t *testing.T) {
+	r := newEventReader(&oneByteReader{s: `{"value":"1","ts":5} {"name":"b","value":2,"ts":6}`})
+	defer r.release()
+
+	var ev Event
+	if err := r.next(&ev); !isFieldError(err) {
+		t.Fatalf("first event: %v, want a field error", err)
+	}
+	if err := r.next(&ev); err != nil || ev.Name != "b" || ev.TS != 6 {
+		t.Fatalf("second event: %+v, %v", ev, err)
+	}
+}
+
+// A body that stops arriving is the network's failure. Reported as malformed
+// JSON it told a client never to resend good data, and it carried the
+// socket's addresses (§50). /ingest already answered 408.
+func TestBatchReadTimeoutIsNotMalformedJSON(t *testing.T) {
+	s := newStore()
+	a, err := newAlerter(time.Now(), s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(routes(s, a, newLimiter(maxInFlight), newClients()))
+	srv.Config.ReadTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	fmt.Fprintf(conn, "POST /ingest/batch HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n"+
+		`{"name":"cpu.load","value":1,"ts":%d}`+"\n"+`{"name":`, time.Now().UnixMilli())
+
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var resp BatchResponse
+	if err := json.NewDecoder(res.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusRequestTimeout {
+		t.Errorf("status = %d, want 408", res.StatusCode)
+	}
+	if resp.Accepted != 1 {
+		t.Errorf("accepted = %d, want the 1 event that arrived", resp.Accepted)
+	}
+	if !strings.Contains(resp.Fatal, "timed out reading the body at event 1") ||
+		strings.Contains(resp.Fatal, "127.0.0.1") {
+		t.Errorf("fatal = %q, want a timeout at event 1 and no addresses", resp.Fatal)
 	}
 }

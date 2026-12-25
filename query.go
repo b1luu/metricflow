@@ -24,6 +24,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,13 +57,31 @@ type statsQuery struct {
 	names []string
 }
 
+// queryValues parses a request's query string, refusing a malformed one.
+//
+// r.URL.Query() drops any parameter it cannot decode and says nothing, which
+// turns a filter into no filter: ?name=disk.used% (the % should be %25) read
+// as a request for every metric, and ?state=firing% as one for every rule,
+// both under a 200. That is the wrong data §11 refuses to serve (§49).
+func queryValues(r *http.Request) (url.Values, error) {
+	v, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("malformed query string: %v "+
+			"(write %% as %%25 and separate parameters with &)", err)
+	}
+	return v, nil
+}
+
 // parseStatsQuery validates the query string, rejecting rather than
 // clamping. A caller who asks for 50000 metrics and silently receives 1000
 // has been given wrong data with a 200 attached; §11 made the same call for
 // an over-long window and for the same reason.
 func parseStatsQuery(r *http.Request) (statsQuery, error) {
 	q := statsQuery{window: window, limit: maxStatsLimit}
-	v := r.URL.Query()
+	v, err := queryValues(r)
+	if err != nil {
+		return q, err
+	}
 
 	if s := v.Get("window"); s != "" {
 		d, err := time.ParseDuration(s)

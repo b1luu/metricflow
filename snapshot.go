@@ -70,12 +70,19 @@ const (
 	// can drop a few metrics on that first restore.
 	snapMagicV2 = "MFSNAP\x00\x02"
 
-	// maxSnapshotBytes bounds what will be read back. The theoretical
-	// maximum is a full store - 32 shards x 1024 metrics x 6 buckets with
-	// their histograms, around 40 MB - so this is generous, and it is here
-	// to stop a corrupt or hostile file from being read into memory at all.
+	// maxSnapshotBytes bounds a snapshot, in both directions: a larger file
+	// is not decoded, so a larger one is not written either (§49).
+	//
+	// It is not above everything a store can hold. A full store of narrow
+	// metrics is about 9 MB, but size follows how widely values spread
+	// (§47): around 9 000 metrics reporting 1ms-1s latencies reach this, at
+	// under a third of the default cardinality cap.
 	maxSnapshotBytes = 256 << 20
 )
+
+// errSnapshotTooLarge is returned by write when the store encodes to more
+// than restore would accept.
+var errSnapshotTooLarge = errors.New("the store is too large to snapshot")
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -474,6 +481,11 @@ type loadResult struct {
 	loaded  int
 	buckets int
 
+	// future counts metrics that lost buckets dated after now. Apart from
+	// the reasons below, because such a metric may still have been loaded
+	// with the buckets it had left.
+	future int
+
 	stale    int
 	overCap  int
 	reserved int
@@ -489,17 +501,33 @@ func (s *Store) load(metrics []snapshotMetric, now time.Time) loadResult {
 	var res loadResult
 	cutoff := windowStart(now, window)
 
+	// The far edge of what ingest accepts (§16), so nothing the server could
+	// have taken a moment ago is turned away. Past it, the clock has gone
+	// back since the file was written. Nothing would evict such a bucket
+	// until the clock caught up, and every query until then would count it
+	// as recent.
+	latest := now.Add(bucketWidth).Unix()
+
 	for _, m := range metrics {
 		// A snapshot from long enough ago is entirely stale, which is not
 		// an error - it is what retention means.
 		live := make(map[int64]*Agg, len(m.buckets))
+		future := false
 		for key, a := range m.buckets {
-			if key >= cutoff {
+			switch {
+			case key > latest:
+				future = true
+			case key >= cutoff:
 				live[key] = a
 			}
 		}
+		if future {
+			res.future++
+		}
 		if len(live) == 0 {
-			res.stale++
+			if !future {
+				res.stale++
+			}
 			continue
 		}
 		// The reserved namespace is never written, so a file containing it
@@ -538,6 +566,10 @@ type snapshotter struct {
 	store *Store
 	path  string
 
+	// maxBytes is maxSnapshotBytes. A field so a test can reach the limit
+	// without encoding a quarter of a gigabyte.
+	maxBytes int
+
 	mu        sync.Mutex
 	wroteOnce bool // this process has replaced the current file at least once
 
@@ -553,7 +585,7 @@ type snapshotter struct {
 }
 
 func newSnapshotter(s *Store, path string) *snapshotter {
-	return &snapshotter{store: s, path: path}
+	return &snapshotter{store: s, path: path, maxBytes: maxSnapshotBytes}
 }
 
 // prev is where the generation before the current one lives.
@@ -575,6 +607,17 @@ func (sn *snapshotter) prev() string { return sn.path + ".prev" }
 // one, which restore treats as a fallback rather than as a failure.
 func (sn *snapshotter) write(now time.Time) error {
 	data := sn.store.snapshot(now)
+
+	// Refused before anything on disk is touched. Writing it would succeed,
+	// report a fresh age and no failures, and rotate a readable generation
+	// away in favour of one the next start is certain to reject - so the
+	// first sign of trouble would be an empty store (§49).
+	if len(data) > sn.maxBytes {
+		sn.failures.Add(1)
+		return fmt.Errorf("%w: it encodes to %d bytes, over the %d-byte limit; "+
+			"lower METRICFLOW_MAX_METRICS to bound it",
+			errSnapshotTooLarge, len(data), sn.maxBytes)
+	}
 
 	dir := filepath.Dir(sn.path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(sn.path)+".tmp*")

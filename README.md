@@ -182,11 +182,14 @@ no enclosing array — and replies with what it did:
 A bad event costs exactly itself. A firehose that discarded 98 good samples
 because two were malformed would be worse than useless, so rejection is per
 event — reported, never silent, with each reject's index in the batch you
-sent. The error list is capped; the count is not.
+sent. The error list is capped; the count is not. That includes a field of the
+wrong type, such as `"value": "1"`: it is valid JSON, so the server can still
+see where the next event starts.
 
 `accepted` and `rejected` are accurate on **every** status this endpoint
 returns, not just `200`. If a batch is cut short — by the 1 MiB body cap, the
-10 000 event cap, or malformed JSON that the parser cannot resync past — the
+10 000 event cap, a body that stops arriving (`408`, and safe to resend from
+there), or malformed JSON that the parser cannot resync past — the
 events before the break stay applied and the reply says how far it got in a
 `fatal` field. That is what lets a client know exactly what to resend, and it
 keeps the invariant the rest of the project holds: the events the server says
@@ -214,8 +217,11 @@ aggregates are the conclusion, and they are 289 bytes per metric (9 MB at full
 cardinality). Histograms go in the file too, so percentiles survive rather than
 being silently flattened to averages.
 
-A graceful shutdown loses nothing — it takes a final snapshot on the way out.
-A crash loses at most one interval. That bound is the design, not a
+A graceful shutdown loses nothing — it takes a snapshot as soon as it is told
+to stop, and another once in-flight requests have drained. The first matters
+under `docker stop`, which kills after 10 seconds, when a slow upload can hold
+the drain for 15. If the process is killed mid-drain, only what those last
+requests added is lost. A crash loses at most one interval. That bound is the design, not a
 shortcoming: zero-loss durability means persisting every event before
 acknowledging it, which is a different system.
 
@@ -223,6 +229,13 @@ The file is written temp-sync-rename so a reader never sees a partial one, and
 carries a magic, a version and a checksum so a damaged one is refused rather
 than misread — every single-bit flip and every truncation of a real snapshot
 is rejected by a test.
+
+**A snapshot has a size limit of 256 MiB**, and a store that encodes to more is
+not saved at all. Narrow metrics never get near it; roughly 9,000 metrics
+reporting latencies from 1 ms to 1 s do. The write is refused, logged and
+counted in `metricflow.snapshot.write_failures`, and
+`metricflow.snapshot.age_seconds` keeps climbing. Lower
+`METRICFLOW_MAX_METRICS` to stay under it. See [DESIGN.md](DESIGN.md) §49.
 
 Each write keeps the file it replaces as `snap.bin.prev`, so a snapshot that
 turns out to be unreadable is not the only copy. Startup tries the current
@@ -264,6 +277,10 @@ restart.
 - To change the key, stop the server, move or delete **both** `snap.bin` and
   `snap.bin.prev`, then start it again. This loses the saved window, up to 60
   seconds.
+
+**If the clock has gone back** since the snapshot was written, buckets dated
+more than 10 seconds ahead are dropped with a warning. They would otherwise
+count as recent in every query until the clock caught up.
 
 **Upgrading from a v2 snapshot** keeps its data. v2 has no key, so metrics
 move between shards once, and a nearly full store can drop some on that first
@@ -432,6 +449,9 @@ rather than leaving you to discover it. See [DESIGN.md](DESIGN.md) §43.
 `?prefix=` narrows by name, `?limit=` narrows how many metrics are computed
 (it may only narrow — asking for more is a `400`, not a silent clamp), and
 `?after=` continues from a previous page's `next`.
+
+A query string that does not decode is a `400` on every read endpoint. Write a
+`%` in a metric name as `%25`: `?name=disk.used%25`.
 
 ### Time series
 

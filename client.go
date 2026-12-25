@@ -227,6 +227,23 @@ func queryCost(walked, computed int) int64 {
 	return int64(computed) + (int64(walked)+namesPerMetric-1)/namesPerMetric
 }
 
+// maxEpochLag is how far behind the current epoch a clock reading may be and
+// still be taken for a late one.
+//
+// Epochs come from the wall clock, and two things make a reading older than
+// the last. A request can be slow to use the time it took, which is late by
+// no more than a request can last. Or the clock was put back, and then the
+// old epoch is not coming round again: holding on to it kept a client that
+// had spent its budget refused for as long as the clock had been wrong (§50).
+// The window is comfortably past the first, and bounds the second.
+const maxEpochLag = window
+
+// newEpoch reports whether epoch, from a clock reading just taken, starts a
+// fresh budget for a client last seen in current. Both are unix seconds.
+func newEpoch(current, epoch int64) bool {
+	return epoch > current || current-epoch > int64(maxEpochLag/time.Second)
+}
+
 // allowQuery reports whether this client has any query budget left in the
 // current epoch. It does not reserve anything - the charge happens after
 // the query, when what it cost is actually known.
@@ -243,7 +260,7 @@ func (c *client) allowQuery(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if epoch > c.queryEpoch {
+	if newEpoch(c.queryEpoch, epoch) {
 		c.queryEpoch, c.querySpent = epoch, 0
 	}
 	return c.querySpent < maxQueryCostPerEpoch
@@ -260,7 +277,7 @@ func (c *client) chargeQuery(now time.Time, cost int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if epoch > c.queryEpoch {
+	if newEpoch(c.queryEpoch, epoch) {
 		c.queryEpoch, c.querySpent = epoch, 0
 	}
 	c.querySpent += cost
@@ -284,9 +301,9 @@ func (c *client) allowNewName(now time.Time) bool {
 	// The window is derived from the clock rather than reset by a ticker,
 	// so there is no third background loop to run, supervise and shut down
 	// - and a client that goes quiet needs no cleanup to stop counting.
-	// Monotonic (> rather than !=) so a delayed request from an earlier
-	// epoch or a backward NTP step cannot wipe the current epoch's count.
-	if epoch > c.epoch {
+	// A slightly older epoch does not count as a new one, so a delayed
+	// request or a small backward step cannot wipe the current count.
+	if newEpoch(c.epoch, epoch) {
 		c.epoch, c.created = epoch, 0
 	}
 	if c.created >= maxNewNamesPerEpoch {

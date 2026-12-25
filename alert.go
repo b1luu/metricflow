@@ -242,6 +242,10 @@ type AlertState struct {
 	State  State     `json:"state"`
 	Value  float64   `json:"value"` // observed at the last evaluation
 	Since  time.Time `json:"since"`
+
+	// rule is the definition this state is about. The name alone does not
+	// say: a reload can keep a name and change everything it means.
+	rule Rule
 }
 
 // Alerter evaluates a fixed set of rules against a Store on demand.
@@ -279,6 +283,7 @@ func newAlerter(now time.Time, s *Store, rules []Rule) (*Alerter, error) {
 			Metric: r.Metric,
 			State:  StateNoData, // nothing observed yet, which is the truth
 			Since:  now,
+			rule:   r,
 		}
 	}
 	return &Alerter{states: states, store: s, rules: rules}, nil
@@ -304,10 +309,12 @@ func (a *Alerter) evaluateAll(now time.Time) {
 
 		a.mu.Lock()
 		st := a.states[r.Name]
-		if st == nil {
-			// A rule removed by a reload after this pass took its copy of
-			// the rules. Nothing to update and nothing to report: the rule
-			// is gone, and its state went with it.
+		if st == nil || st.rule != r {
+			// A rule removed or redefined by a reload after this pass took
+			// its copy of the rules. Nothing to update and nothing to
+			// report: the rule is gone, and its state went with it. Writing
+			// the old rule's verdict into its successor would let a rule
+			// that now has to hold For an hour start out already firing.
 			a.mu.Unlock()
 			continue
 		}
@@ -411,6 +418,7 @@ func (a *Alerter) SetRules(now time.Time, rules []Rule) error {
 			Metric: r.Metric,
 			State:  StateNoData,
 			Since:  now,
+			rule:   r,
 		}
 	}
 
@@ -591,7 +599,10 @@ func (a *Alerter) handleAlerts(w http.ResponseWriter, r *http.Request) {
 // under a 200 has been handed wrong data.
 func parseAlertsQuery(r *http.Request) (alertsQuery, error) {
 	q := alertsQuery{limit: maxAlertsLimit}
-	v := r.URL.Query()
+	v, err := queryValues(r)
+	if err != nil {
+		return q, err
+	}
 
 	if s := v.Get("limit"); s != "" {
 		n, err := strconv.Atoi(s)

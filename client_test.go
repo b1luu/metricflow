@@ -1454,3 +1454,50 @@ func TestWrongMethodGets405BeforeIdentifyAndLimiter(t *testing.T) {
 		t.Errorf("wrong-method requests hit limiter (%d shedded), want 0", got)
 	}
 }
+
+// When the clock is put back, the epoch a budget was spent in is not coming
+// round again for as long as the clock was wrong. A client must not be
+// refused for all of that time (§50).
+func TestBudgetsRecoverWhenTheClockGoesBack(t *testing.T) {
+	now := time.Now().Truncate(queryEpoch)
+
+	spent := func(at time.Time) *client {
+		c := &client{}
+		c.chargeQuery(at, maxQueryCostPerEpoch)
+		for i := 0; i < maxNewNamesPerEpoch; i++ {
+			c.allowNewName(at)
+		}
+		if c.allowQuery(at) || c.allowNewName(at) {
+			t.Fatal("setup: both budgets should be spent")
+		}
+		return c
+	}
+
+	// Up to the lag a request can account for, it is a late reading.
+	c := spent(now.Add(maxEpochLag))
+	if c.allowQuery(now) || c.allowNewName(now) {
+		t.Errorf("a reading %s behind refilled a budget", maxEpochLag)
+	}
+
+	// Past it, the clock has moved.
+	for _, back := range []time.Duration{maxEpochLag + queryEpoch, 6 * time.Hour} {
+		c := spent(now.Add(back))
+		if !c.allowQuery(now) || !c.allowNewName(now) {
+			t.Errorf("still refused after the clock went back %s", back)
+		}
+
+		// A refill, not an exemption: the budget is enforced from here on.
+		c.chargeQuery(now, maxQueryCostPerEpoch)
+		if c.allowQuery(now) {
+			t.Errorf("the query budget stopped applying after going back %s", back)
+		}
+	}
+
+	// chargeQuery decides for itself, since a charge can be the first call to
+	// see the new time.
+	c = spent(now.Add(time.Hour))
+	c.chargeQuery(now, 1)
+	if !c.allowQuery(now) {
+		t.Error("a charge after the clock went back was added to the old epoch's spend")
+	}
+}

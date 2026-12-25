@@ -40,6 +40,32 @@ var errIncomplete = errors.New("incomplete JSON value")
 // http.MaxBytesError.
 var errEventTooLarge = errors.New("single event exceeds the body limit")
 
+// fieldError means the event is well-formed JSON holding a value its field
+// cannot take: "value":"1", or a ts of 1.5.
+//
+// It is distinct from a syntax error because the two leave the reader in
+// different places. After a syntax error nobody knows where the next event
+// starts; after this one the whole object has been read, so the reader stands
+// exactly at the end of it and a batch can carry on (§25, §49).
+type fieldError struct{ msg string }
+
+func (e *fieldError) Error() string { return e.msg }
+
+// Built once, so a batch of mistyped events costs no allocation for each.
+var (
+	errNameType   = &fieldError{"name must be a string"}
+	errValueType  = &fieldError{"value must be a number"}
+	errValueRange = &fieldError{"value is out of range"}
+	errTSType     = &fieldError{"ts must be an integer (unix milliseconds)"}
+)
+
+// isFieldError reports whether err condemns one event rather than the stream
+// it came from.
+func isFieldError(err error) bool {
+	_, ok := err.(*fieldError)
+	return ok
+}
+
 // parseEvent decodes one JSON object into ev and reports how many bytes it
 // consumed, including any leading whitespace.
 //
@@ -50,7 +76,7 @@ func parseEvent(b []byte, ev *Event) (int, error) {
 	var name []byte
 	n, err := parseEventName(b, ev, &name)
 	if err != nil {
-		return 0, err
+		return n, err
 	}
 	ev.Name = string(name)
 	return n, nil
@@ -63,10 +89,18 @@ func parseEvent(b []byte, ev *Event) (int, error) {
 // which for the batch reader is the next refill - so a caller must finish
 // with it inside the same iteration, and must not put it in the store
 // without copying.
+//
+// A fieldError comes with the number of bytes consumed, because the event was
+// read to its end; any other error comes with zero.
 func parseEventName(b []byte, ev *Event, name *[]byte) (int, error) {
 	p := parser{b: b}
 	if err := p.event(ev, name); err != nil {
 		return 0, err
+	}
+	// Judged only now that the whole object has parsed: a syntax error after
+	// a mistyped field is still a syntax error.
+	if p.bad != nil {
+		return p.i, p.bad
 	}
 	return p.i, nil
 }
@@ -74,6 +108,24 @@ func parseEventName(b []byte, ev *Event, name *[]byte) (int, error) {
 type parser struct {
 	b []byte
 	i int
+
+	// bad is the first field whose value had the wrong type. Held rather
+	// than returned on the spot, so the rest of the event is still consumed.
+	bad *fieldError
+}
+
+// reject notes a mistyped field, keeping the first.
+func (p *parser) reject(e *fieldError) {
+	if p.bad == nil {
+		p.bad = e
+	}
+}
+
+// mistyped notes a mistyped field and steps over its value. The value still
+// has to be JSON: if it is not, that is a syntax error and wins.
+func (p *parser) mistyped(e *fieldError) error {
+	p.reject(e)
+	return p.skip(1)
 }
 
 func (p *parser) atEnd() bool { return p.i >= len(p.b) }
@@ -280,7 +332,7 @@ func (p *parser) strBytesField(dst *[]byte) error {
 		return err
 	}
 	if p.b[p.i] != '"' {
-		return errors.New("expected a string")
+		return p.mistyped(errNameType)
 	}
 	b, err := p.strBytes()
 	if err != nil {
@@ -309,6 +361,9 @@ func (p *parser) floatField(dst *float64) error {
 	if isNull, err := p.null(); err != nil || isNull {
 		return err
 	}
+	if !p.atNumber() {
+		return p.mistyped(errValueType)
+	}
 	start, err := p.numberSpan()
 	if err != nil {
 		return err
@@ -327,7 +382,10 @@ func (p *parser) floatField(dst *float64) error {
 		f, err = strconv.ParseFloat(string(lit), 64)
 	}
 	if err != nil {
-		return errors.New("invalid number")
+		// numberSpan has checked the grammar, so all that is left to fail
+		// is the magnitude.
+		p.reject(errValueRange)
+		return nil
 	}
 	*dst = f
 	return nil
@@ -336,6 +394,9 @@ func (p *parser) floatField(dst *float64) error {
 func (p *parser) intField(dst *int64) error {
 	if isNull, err := p.null(); err != nil || isNull {
 		return err
+	}
+	if !p.atNumber() {
+		return p.mistyped(errTSType)
 	}
 	start, err := p.numberSpan()
 	if err != nil {
@@ -348,7 +409,8 @@ func (p *parser) intField(dst *int64) error {
 	// the same refusal it always did.
 	n, err := parseInt(p.b[start:p.i])
 	if err != nil {
-		return errors.New("invalid integer")
+		p.reject(errTSType)
+		return nil
 	}
 	*dst = n
 	return nil
@@ -468,6 +530,9 @@ func (p *parser) numberSpan() (int, error) {
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// atNumber reports whether the next value starts like a number.
+func (p *parser) atNumber() bool { return p.b[p.i] == '-' || isDigit(p.b[p.i]) }
 
 // str reads a JSON string starting at the opening quote.
 //
@@ -881,6 +946,11 @@ type eventReader struct {
 	err   error // sticky: the read that ended the stream, EOF or otherwise
 	reads int   // count of underlying Read calls that delivered bytes
 
+	// parsed is how many bytes have been handed to the parser, counting a
+	// byte again each time it is parsed again. It is what a test holds to a
+	// multiple of the input, so the cost of a split event stays linear.
+	parsed int
+
 	// The pooled array buf started as. Kept separately because growth
 	// replaces buf, and it is the original that goes back in the pool.
 	pooled *[]byte
@@ -924,9 +994,9 @@ func (er *eventReader) release() {
 //
 // A value split across two reads is the case this is all for: parseEvent says
 // errIncomplete, more bytes arrive, and the same value is parsed again from
-// its start. Re-parsing a prefix is cheap and happens at most once per refill,
-// where the alternative - a resumable parser - would complicate every
-// function in this file to save nothing measurable.
+// its start. A resumable parser would avoid that and complicate every
+// function in this file, so what is resumable instead is the question of
+// whether parsing again could help - see valueEnd.
 // next decodes the next event, building its name as a string. Used by
 // tests and by anything that keeps the event past the call; the batch path
 // uses nextName, which does not allocate.
@@ -942,12 +1012,44 @@ func (er *eventReader) next(ev *Event) error {
 // nextName decodes the next event, leaving the name as bytes inside the
 // read buffer. The slice is valid until the next call, because that call
 // may refill the buffer underneath it.
+//
+// After a fieldError the reader has moved past the event it describes, so the
+// caller may keep going. Any other error ends the stream.
 func (er *eventReader) nextName(ev *Event, name *[]byte) error {
+	var (
+		end   valueEnd
+		tried int // bytes in hand at the last attempt; 0 before the first
+	)
 	for {
+		// Consumed rather than left for the parser to step over, or a long
+		// run of blanks would be stepped over again on every read. Once the
+		// value has begun this finds nothing to do.
+		er.skipSpace()
+
+		// Parsing again is worth it when the value has closed, or the stream
+		// has ended and this is all there will be. Doubling is the third
+		// case: it finds a syntax error without waiting for a close that may
+		// never come, and because each attempt is at least twice the last,
+		// they all add up to a small multiple of the final size. With tried
+		// at 0 nothing is deferred, so there is always a first attempt.
+		have := er.end - er.pos
+		if have < 2*tried && er.err == nil && !end.found(er.buf[er.pos:er.end]) {
+			if err := er.fill(); err != nil {
+				return err
+			}
+			continue
+		}
+		tried = have
+		er.parsed += have
+
 		n, err := parseEventName(er.buf[er.pos:er.end], ev, name)
 		if err == nil {
 			er.pos += n
 			return nil
+		}
+		if isFieldError(err) {
+			er.pos += n
+			return err
 		}
 		if err != errIncomplete {
 			return err
@@ -976,6 +1078,61 @@ func (er *eventReader) nextName(ev *Event, name *[]byte) error {
 			return err
 		}
 	}
+}
+
+// valueEnd looks for the end of the object an event is, across however many
+// reads it takes to arrive, visiting each byte once.
+//
+// It only counts brackets outside strings, so it accepts plenty that is not
+// JSON, and that is safe because it never judges the input: it says when to
+// ask the parser. What it must not do is miss a close, and it cannot. While
+// the parser calls the input a valid prefix, the two agree on the nesting; if
+// they disagree, the input is already a syntax error.
+type valueEnd struct {
+	at     int // bytes already visited
+	depth  int
+	quoted bool // inside a string
+	escape bool // the last byte was a backslash inside a string
+}
+
+// found reports whether the value starting at b[0] has closed. b must be the
+// same value each time, with any new bytes at the end, and never empty: it is
+// asked only about a value that has already been tried once.
+func (v *valueEnd) found(b []byte) bool {
+	if b[0] != '{' {
+		return true // a null or a mistake: a few bytes, not worth deferring
+	}
+	for ; v.at < len(b); v.at++ {
+		c := b[v.at]
+		switch {
+		case v.escape:
+			v.escape = false
+		case v.quoted:
+			switch c {
+			case '\\':
+				v.escape = true
+			case '"':
+				v.quoted = false
+			}
+		case c == '"':
+			v.quoted = true
+		case c == '{' || c == '[':
+			v.depth++
+		case c == '}' || c == ']':
+			v.depth--
+			if v.depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// skipSpace consumes JSON whitespace between events.
+func (er *eventReader) skipSpace() {
+	p := parser{b: er.buf[er.pos:er.end]}
+	p.space()
+	er.pos += p.i
 }
 
 // isJSONSpaceOnly reports whether b contains nothing but JSON whitespace

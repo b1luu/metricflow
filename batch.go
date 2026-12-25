@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 )
@@ -121,7 +122,7 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, io.EOF) {
 			break // clean end of the batch
 		}
-		if err != nil {
+		if err != nil && !isFieldError(err) {
 			resp.Fatal, status = describeStreamFailure(err, index)
 			break
 		}
@@ -141,7 +142,11 @@ func (s *Store) handleIngestBatch(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		if err := s.admitForName(now, c, name, ev); err != nil {
+		// A mistyped field and a broken contract cost the same: this event.
+		if err == nil {
+			err = s.admitForName(now, c, name, ev)
+		}
+		if err != nil {
 			resp.Rejected++
 			mayRetry := retryableIngestError(err)
 			if mayRetry {
@@ -205,6 +210,13 @@ func describeStreamFailure(err error, index int) (string, int) {
 	if errors.As(err, &tooBig) || errors.Is(err, errEventTooLarge) {
 		return fmt.Sprintf("body exceeded %d bytes at event %d; "+
 			"everything before this point was applied", maxBatchBody, index), http.StatusRequestEntityTooLarge
+	}
+	// A body that stopped arriving is not a body that was wrong. Calling it
+	// malformed told the client never to resend it, and quoted the socket's
+	// addresses back. /ingest gives the same answer for the same failure.
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Sprintf("timed out reading the body at event %d; "+
+			"everything before this point was applied", index), http.StatusRequestTimeout
 	}
 	return fmt.Sprintf("malformed JSON at event %d (%v); the rest of the "+
 		"body could not be read, everything before it was applied",

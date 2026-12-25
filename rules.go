@@ -12,7 +12,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -123,7 +125,11 @@ func loadRules(path string) ([]Rule, error) {
 	}
 	// A second value in the file is a file that means something other than
 	// what it says, so it is refused rather than half-read.
-	if dec.More() {
+	//
+	// Asked by reading on rather than with dec.More, which answers for the
+	// inside of a list: a stray ] or } reads to it as the end of one, so a
+	// misplaced bracket used to drop every rule after it in silence (§50).
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parsing %s: unexpected data after the rule list", path)
 	}
 

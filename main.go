@@ -845,6 +845,10 @@ func run(ctx context.Context, ln net.Listener) error {
 			log.Printf("restored %d metrics (%d buckets) from %s; "+
 				"dropped: %d stale, %d over cap, %d reserved",
 				res.loaded, res.buckets, res.from, res.stale, res.overCap, res.reserved)
+			if res.future > 0 {
+				log.Printf("WARNING: %d metrics held data dated after now, which was not "+
+					"restored; the clock has gone back since the snapshot was written", res.future)
+			}
 			if res.overCap > 0 {
 				// Unlike a stale metric, this one may still be in use, and
 				// its events are refused for as long as its shard is full.
@@ -1019,7 +1023,24 @@ func run(ctx context.Context, ln net.Listener) error {
 	// argued where the constant is defined.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
-	shutdownErr := srv.Shutdown(shutdownCtx)
+	drained := make(chan error, 1)
+	go func() { drained <- srv.Shutdown(shutdownCtx) }()
+
+	// Save now, without waiting for the drain. One slow upload can hold the
+	// drain for all of shutdownGrace, and `docker stop` kills after ten
+	// seconds - so a snapshot taken only at the end may never be taken, and
+	// everything accepted since the last periodic one goes with it (§49).
+	//
+	// The periodic loop is joined first. If it is mid-write it holds older
+	// data, and must not rename that into place on top of this.
+	<-snapDone
+	if snap != nil {
+		if err := snap.write(time.Now()); err != nil {
+			log.Printf("snapshot at shutdown failed: %v", err)
+		}
+	}
+
+	shutdownErr := <-drained
 
 	// Every background loop watches ctx, which is already cancelled, so
 	// these return promptly.
@@ -1027,10 +1048,9 @@ func run(ctx context.Context, ln net.Listener) error {
 	<-alertDone
 	<-sweepDone
 	<-selfDone
-	<-snapDone
 
-	// A final snapshot once everything has stopped writing, so a planned
-	// restart loses nothing at all rather than up to one interval. Taken
+	// A final snapshot once everything has stopped writing, which adds
+	// whatever the drained requests recorded after the one above. Taken
 	// after the loops have joined, so nothing is mutating the store while
 	// it is being read.
 	if snap != nil {
@@ -1087,6 +1107,19 @@ func commandLine(args []string, stdout, stderr io.Writer) (addr string, serve bo
 	return addr, true, 0
 }
 
+// shutdownSignal returns a context cancelled by the first Ctrl-C or SIGTERM,
+// after which a second one kills the process immediately.
+//
+// The second half needs stop to run as soon as the first signal lands.
+// NotifyContext keeps catching signals until stop is called, even once its
+// context is done, so deferring stop to the end of main - which is all this
+// used to do - swallowed every further Ctrl-C for the whole drain (§15).
+func shutdownSignal(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
+}
+
 func main() {
 	addr, serve, code := commandLine(os.Args[1:], os.Stdout, os.Stderr)
 	if !serve {
@@ -1099,9 +1132,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// ctx is cancelled on the first Ctrl-C / SIGTERM; stop() then restores
-	// default handling so a second Ctrl-C kills immediately.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdownSignal(context.Background())
 	defer stop()
 
 	if err := run(ctx, ln); err != nil {
