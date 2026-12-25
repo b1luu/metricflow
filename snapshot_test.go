@@ -2131,3 +2131,71 @@ func TestASnapshotTooLargeToRestoreIsNotWritten(t *testing.T) {
 		}
 	}
 }
+
+// `docker stop` kills after ten seconds, and one slow upload can hold the
+// drain for longer. What was accepted before the signal has to reach the disk
+// without waiting for that (§49).
+func TestShutdownSavesBeforeTheDrainFinishes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	addr, stop := runUntil(t, path)
+	postEvent(t, addr, "early", 1)
+
+	// An upload that never finishes on its own. The accepted event in it
+	// proves the handler is running rather than still queued.
+	slow, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	event := fmt.Sprintf(`{"name":"slow","value":1,"ts":%d}`+"\n", time.Now().UnixMilli())
+	fmt.Fprintf(slow, "POST /ingest/batch HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s",
+		len(event)+1, event)
+	deadline := time.Now().Add(10 * time.Second)
+	for fetchStats(t, addr, "?name=slow").Matched == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the slow upload was never read")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+
+	saved := func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false // between the two renames
+		}
+		metrics, _, err := decodeSnapshot(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range metrics {
+			if m.name == "early" {
+				return true
+			}
+		}
+		return false
+	}
+	// Well inside the periodic interval, so only shutdown can have written it.
+	for deadline = time.Now().Add(5 * time.Second); !saved(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the event was not on disk while the drain was still waiting")
+		}
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("run returned (%v) with the upload open; this proved nothing about the drain", err)
+	default:
+	}
+
+	// Let the upload finish: the drain ends cleanly, and the final snapshot
+	// still runs after it.
+	fmt.Fprint(slow, "\n")
+	if err := <-stopped; err != nil {
+		t.Errorf("shutdown: %v", err)
+	}
+	if !saved() {
+		t.Error("the final snapshot lost what the first one had")
+	}
+}

@@ -1019,7 +1019,24 @@ func run(ctx context.Context, ln net.Listener) error {
 	// argued where the constant is defined.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
-	shutdownErr := srv.Shutdown(shutdownCtx)
+	drained := make(chan error, 1)
+	go func() { drained <- srv.Shutdown(shutdownCtx) }()
+
+	// Save now, without waiting for the drain. One slow upload can hold the
+	// drain for all of shutdownGrace, and `docker stop` kills after ten
+	// seconds - so a snapshot taken only at the end may never be taken, and
+	// everything accepted since the last periodic one goes with it (§49).
+	//
+	// The periodic loop is joined first. If it is mid-write it holds older
+	// data, and must not rename that into place on top of this.
+	<-snapDone
+	if snap != nil {
+		if err := snap.write(time.Now()); err != nil {
+			log.Printf("snapshot at shutdown failed: %v", err)
+		}
+	}
+
+	shutdownErr := <-drained
 
 	// Every background loop watches ctx, which is already cancelled, so
 	// these return promptly.
@@ -1027,10 +1044,9 @@ func run(ctx context.Context, ln net.Listener) error {
 	<-alertDone
 	<-sweepDone
 	<-selfDone
-	<-snapDone
 
-	// A final snapshot once everything has stopped writing, so a planned
-	// restart loses nothing at all rather than up to one interval. Taken
+	// A final snapshot once everything has stopped writing, which adds
+	// whatever the drained requests recorded after the one above. Taken
 	// after the loops have joined, so nothing is mutating the store while
 	// it is being read.
 	if snap != nil {
