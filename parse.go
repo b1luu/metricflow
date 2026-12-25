@@ -946,6 +946,11 @@ type eventReader struct {
 	err   error // sticky: the read that ended the stream, EOF or otherwise
 	reads int   // count of underlying Read calls that delivered bytes
 
+	// parsed is how many bytes have been handed to the parser, counting a
+	// byte again each time it is parsed again. It is what a test holds to a
+	// multiple of the input, so the cost of a split event stays linear.
+	parsed int
+
 	// The pooled array buf started as. Kept separately because growth
 	// replaces buf, and it is the original that goes back in the pool.
 	pooled *[]byte
@@ -989,9 +994,9 @@ func (er *eventReader) release() {
 //
 // A value split across two reads is the case this is all for: parseEvent says
 // errIncomplete, more bytes arrive, and the same value is parsed again from
-// its start. Re-parsing a prefix is cheap and happens at most once per refill,
-// where the alternative - a resumable parser - would complicate every
-// function in this file to save nothing measurable.
+// its start. A resumable parser would avoid that and complicate every
+// function in this file, so what is resumable instead is the question of
+// whether parsing again could help - see valueEnd.
 // next decodes the next event, building its name as a string. Used by
 // tests and by anything that keeps the event past the call; the batch path
 // uses nextName, which does not allocate.
@@ -1011,7 +1016,32 @@ func (er *eventReader) next(ev *Event) error {
 // After a fieldError the reader has moved past the event it describes, so the
 // caller may keep going. Any other error ends the stream.
 func (er *eventReader) nextName(ev *Event, name *[]byte) error {
+	var (
+		end   valueEnd
+		tried int // bytes in hand at the last attempt; 0 before the first
+	)
 	for {
+		if tried == 0 {
+			// Consumed rather than left for the parser to step over, or a
+			// long run of blanks would be stepped over again on every read.
+			er.skipSpace()
+		}
+
+		// Parsing again is worth it when the value has closed, or the stream
+		// has ended and this is all there will be. Doubling is the third
+		// case: it finds a syntax error without waiting for a close that may
+		// never come, and because each attempt is at least twice the last,
+		// they all add up to a small multiple of the final size.
+		have := er.end - er.pos
+		if tried > 0 && have < 2*tried && er.err == nil && !end.found(er.buf[er.pos:er.end]) {
+			if err := er.fill(); err != nil {
+				return err
+			}
+			continue
+		}
+		tried = have
+		er.parsed += have
+
 		n, err := parseEventName(er.buf[er.pos:er.end], ev, name)
 		if err == nil {
 			er.pos += n
@@ -1048,6 +1078,60 @@ func (er *eventReader) nextName(ev *Event, name *[]byte) error {
 			return err
 		}
 	}
+}
+
+// valueEnd looks for the end of the object an event is, across however many
+// reads it takes to arrive, visiting each byte once.
+//
+// It only counts brackets outside strings, so it accepts plenty that is not
+// JSON, and that is safe because it never judges the input: it says when to
+// ask the parser. What it must not do is miss a close, and it cannot. While
+// the parser calls the input a valid prefix, the two agree on the nesting; if
+// they disagree, the input is already a syntax error.
+type valueEnd struct {
+	at     int // bytes already visited
+	depth  int
+	quoted bool // inside a string
+	escape bool // the last byte was a backslash inside a string
+}
+
+// found reports whether the value starting at b[0] has closed. b must be the
+// same value each time, with any new bytes at the end.
+func (v *valueEnd) found(b []byte) bool {
+	if len(b) > 0 && b[0] != '{' {
+		return true // a null or a mistake: a few bytes, not worth deferring
+	}
+	for ; v.at < len(b); v.at++ {
+		c := b[v.at]
+		switch {
+		case v.escape:
+			v.escape = false
+		case v.quoted:
+			switch c {
+			case '\\':
+				v.escape = true
+			case '"':
+				v.quoted = false
+			}
+		case c == '"':
+			v.quoted = true
+		case c == '{' || c == '[':
+			v.depth++
+		case c == '}' || c == ']':
+			v.depth--
+			if v.depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// skipSpace consumes JSON whitespace between events.
+func (er *eventReader) skipSpace() {
+	p := parser{b: er.buf[er.pos:er.end]}
+	p.space()
+	er.pos += p.i
 }
 
 // isJSONSpaceOnly reports whether b contains nothing but JSON whitespace

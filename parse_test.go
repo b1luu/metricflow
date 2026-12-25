@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -868,5 +869,110 @@ func TestIsJSONSpaceOnly(t *testing.T) {
 		if isJSONSpaceOnly([]byte(bad)) {
 			t.Errorf("isJSONSpaceOnly(%q) = true, want false", bad)
 		}
+	}
+}
+
+// chunkReader delivers a body n bytes at a time, as a slow or hostile sender
+// does.
+type chunkReader struct {
+	s string
+	n int
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if r.s == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, r.s[:min(r.n, len(r.s))])
+	r.s = r.s[n:]
+	return n, nil
+}
+
+// An event that arrives in pieces was parsed again from its start for every
+// piece, so a megabyte in 256-byte segments cost seconds of CPU (§50).
+//
+// Counted in bytes parsed rather than timed, so it holds on any machine: at
+// most the input once per doubling, plus a last attempt - never once per read.
+func TestASplitEventIsNotReparsedOnEveryRead(t *testing.T) {
+	const size = 256 << 10
+	event := func(pad string) string {
+		return `{"pad":"` + pad + `","name":"m","value":1,"ts":5}`
+	}
+	cases := map[string]string{
+		"one long string": event(strings.Repeat("a", size)),
+		"escapes":         event(strings.Repeat(`\"`, size/2)),
+		"nested":          `{"pad":[` + strings.Repeat(`{"a":[]},`, size/9) + `0],"name":"m","value":1,"ts":5}`,
+		"leading blanks":  strings.Repeat(" ", size) + event(""),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			er := newEventReader(&chunkReader{s: body, n: 64})
+			defer er.release()
+
+			var ev Event
+			if err := er.next(&ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Name != "m" || ev.Value != 1 || ev.TS != 5 {
+				t.Errorf("decoded %+v", ev)
+			}
+			if limit := 4 * len(body); er.parsed > limit {
+				t.Errorf("parsed %d bytes for a %d-byte body, want at most %d", er.parsed, len(body), limit)
+			}
+			if err := er.next(&ev); err != io.EOF {
+				t.Errorf("after the event: %v, want io.EOF", err)
+			}
+		})
+	}
+}
+
+// Deferring a parse must not change what is decoded or what is refused,
+// however the bytes are cut up.
+func TestHowABodyIsSplitDoesNotChangeTheAnswer(t *testing.T) {
+	good := `{"name":"a","value":1,"ts":2}`
+	bodies := []string{
+		good + good + "\n\n " + good,
+		`{"name":"}{][\"\\","value":1,"ts":2}` + good,
+		`{"x":{"y":[{"z":"]}\\"}]},"name":"n","ts":3}` + good,
+		`{"name":"\ud83d\ude00é","ts":1}` + good,
+		good + ` null ` + good,
+		good + `nul`,
+		good + `nulx` + good,
+		good + `{}` + good,
+		good + `[` + good + `]`,
+		good + `{"a":[}}` + good,
+		good + `{"a":1]` + good,
+		good + `{"a":}` + good,
+		good + `{"name":"never closed` + good,
+		good + `{"a":{"b":1}`,
+		good + `}` + good,
+		"  \n\t ",
+		"",
+	}
+	for _, body := range bodies {
+		want, wantErr := drain(strings.NewReader(body))
+		for n := 1; n <= 9; n++ {
+			got, err := drain(&chunkReader{s: body, n: n})
+			if fmt.Sprint(err) != fmt.Sprint(wantErr) || !slices.Equal(got, want) {
+				t.Errorf("%q in %d-byte reads: %+v, %v; whole: %+v, %v", body, n, got, err, want, wantErr)
+			}
+		}
+	}
+}
+
+// An event is handed over when its last byte arrives, not when something
+// after it does: a client streaming one event at a time is waiting on nothing.
+func TestACompletedEventIsNotHeldBack(t *testing.T) {
+	body := `{"name":"a","value":1,"ts":2}`
+	src := &chunkReader{s: body + "\n" + body, n: 1}
+	er := newEventReader(src)
+	defer er.release()
+
+	var ev Event
+	if err := er.next(&ev); err != nil {
+		t.Fatal(err)
+	}
+	if left := len(src.s); left != len(body)+1 {
+		t.Errorf("%d bytes left unread, want %d: the reader waited for more than the event", left, len(body)+1)
 	}
 }
