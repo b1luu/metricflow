@@ -2014,11 +2014,13 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		live   int // metrics on one shard, under a cap of 2
+		future int // metrics dated after now
 		want   string
 		warned bool
 	}{
-		{"all fit", 2, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
-		{"some over the cap", 5, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 3 over cap, 0 reserved", true},
+		{"all fit", 2, 0, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
+		{"some over the cap", 5, 0, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 3 over cap, 0 reserved", true},
+		{"some from the future", 2, 3, "restored 2 metrics (2 buckets) from %s; dropped: 1 stale, 0 over cap, 0 reserved", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("METRICFLOW_MAX_METRICS", fmt.Sprint(2*shardCount))
@@ -2036,6 +2038,10 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 				if err := src.record(now, Event{Name: name, Value: 1, TS: now.UnixMilli()}); err != nil {
 					t.Fatal(err)
 				}
+			}
+			for i := range tc.future {
+				seedBucket(src, fmt.Sprintf("future.%d", i), now.Add(time.Hour).Truncate(bucketWidth).Unix(),
+					&Agg{Count: 1, Sum: 1, Min: 1, Max: 1})
 			}
 			if err := os.WriteFile(path, src.snapshot(then), 0o600); err != nil {
 				t.Fatal(err)
@@ -2061,6 +2067,16 @@ func TestTheRestoreLogSaysWhyMetricsWereDropped(t *testing.T) {
 			if strings.Contains(got, "did not fit") != tc.warned ||
 				tc.warned && !strings.Contains(got, warning) {
 				t.Errorf("over-cap warning wanted = %v; log:\n%s", tc.warned, got)
+			}
+			warning = fmt.Sprintf("WARNING: %d metrics held data dated after now", tc.future)
+			if strings.Contains(got, "dated after now") != (tc.future > 0) ||
+				tc.future > 0 && !strings.Contains(got, warning) {
+				t.Errorf("want a warning for %d future metrics; log:\n%s", tc.future, got)
+			}
+
+			// The server stopped cleanly, and must not say otherwise.
+			if strings.Contains(got, "snapshot at shutdown failed") {
+				t.Errorf("a successful shutdown snapshot was logged as failed:\n%s", got)
 			}
 
 			// No log line may contain the key, in hex or as numbers.
