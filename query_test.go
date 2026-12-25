@@ -676,3 +676,46 @@ func TestANamedQueryReachesTheReservedNamespace(t *testing.T) {
 		t.Errorf("%s was not reachable by exact name", selfStoreMetrics)
 	}
 }
+
+// A parameter the server cannot decode is an error. url.Query() drops it, and
+// a dropped filter is not a narrower answer but the widest one there is:
+// ?name=disk.used% came back as every metric in the store (§49).
+func TestAMalformedQueryStringIsRefused(t *testing.T) {
+	s := newStore()
+	seedNames(t, s, "disk.used%", "other.a", "other.b")
+	a, err := newAlerter(time.Now(), s, defaultRules())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := routes(s, a, newLimiter(maxInFlight), newClients())
+
+	get := func(path, raw string) *httptest.ResponseRecorder {
+		// Set after construction: NewRequest would refuse some of these.
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.URL.RawQuery = raw
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	for _, c := range []struct{ path, raw string }{
+		{"/stats", "name=disk.used%"},
+		{"/stats", "prefix=disk%zz"},
+		{"/stats", "window=10s;limit=1"},
+		{"/series", "name=other.a&name=disk.used%"},
+		{"/alerts", "state=firing%"},
+		{"/alerts", "state=firing;limit=1"},
+	} {
+		rec := get(c.path, c.raw)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "malformed query string") {
+			t.Errorf("%s?%s: %d %q, want a 400 naming the query string",
+				c.path, c.raw, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Written correctly, the same name is an ordinary lookup.
+	if rec := get("/stats", "name=disk.used%25"); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"matched":1`) {
+		t.Errorf("the escaped form: %d %q", rec.Code, rec.Body.String())
+	}
+}

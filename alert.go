@@ -591,7 +591,10 @@ func (a *Alerter) handleAlerts(w http.ResponseWriter, r *http.Request) {
 // under a 200 has been handed wrong data.
 func parseAlertsQuery(r *http.Request) (alertsQuery, error) {
 	q := alertsQuery{limit: maxAlertsLimit}
-	v := r.URL.Query()
+	v, err := queryValues(r)
+	if err != nil {
+		return q, err
+	}
 
 	if s := v.Get("limit"); s != "" {
 		n, err := strconv.Atoi(s)
