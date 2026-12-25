@@ -203,6 +203,11 @@ are checked in so you can measure them yourself.
   §27 capped metric names and called it the memory bound; measured, the same cap allows anywhere from 59 MB to 3.5 GB depending on how widely clients spread their values — a thirty-fold range the cap has no opinion about.
 - [48. Giving the operator the lever](#48-giving-the-operator-the-lever)  
   §47 ended by saying the operator now has the arithmetic to size the cardinality cap, and there was nothing to set — a measurement with no lever. `METRICFLOW_MAX_METRICS` is the lever, and the interesting question is why this knob exists when `shardCount` deliberately does not.
+
+**Holding the code to its own claims**
+
+- [49. Five promises the code did not keep](#49-five-promises-the-code-did-not-keep)  
+  Reading the documentation as a list of claims and testing each one found five that were false, all on ordinary paths and all behind a passing test suite.
 ## Design choices
 
 ### 1. Store the conclusion, not the events
@@ -536,17 +541,20 @@ The old line-per-metric plaintext was always a placeholder.
 
 `main` builds a signal-cancelled context (`signal.NotifyContext` on
 `os.Interrupt` / `SIGTERM`) and hands it to `run(ctx, ln)`. `run` serves until
-the context is cancelled, then calls `srv.Shutdown` with a 5-second deadline.
+the context is cancelled, then calls `srv.Shutdown` with a deadline
+(`shutdownGrace`, §33).
 
 - **Why it matters:** the plain `http.ListenAndServe` is killed mid-request on
   Ctrl-C — an in-flight `/ingest` is just dropped. `Shutdown` stops accepting
   new connections but lets open ones finish first. Under the load harness,
   "requests in flight when the process is told to stop" is exactly a failure
   mode worth handling correctly.
-- **The 5s deadline:** a stuck client shouldn't hold the process open forever.
+- **The deadline:** a stuck client shouldn't hold the process open forever.
   After the deadline `Shutdown` returns an error and `main` exits non-zero.
-- **`stop()` (deferred) after the signal:** restores default handling so a
-  second Ctrl-C kills immediately — the standard "I really mean it" hatch.
+- **`stop()` runs as soon as the first signal lands** (`shutdownSignal`, via
+  `context.AfterFunc`): it restores default handling so a second Ctrl-C kills
+  immediately — the standard "I really mean it" hatch. It used to be only
+  deferred to the end of `main`, which is after the drain (§49).
 - **Split into `run(ctx, ln)`:** `main` is then just listen + signal wiring +
   `run` — the part that's pure boilerplate. `run` takes a `net.Listener` so a
   test drives the entire lifecycle with a cancellable context and a
@@ -1265,7 +1273,8 @@ off-by-one `TestBatchAcceptsExactlyTheEventCap` caught on its first run.
 nothing sound to resync to — a stray brace could be a truncated object or the
 start of a valid one — so claiming to have skipped just that event would be a
 guess. The stream stops, everything before it stays applied, and the response
-says where.
+says where. A field of the wrong type is not a syntax error and does not end
+the batch (§49).
 
 **The measurement** (Ryzen 7 7800X3D, `-count=3`, median, per event):
 
@@ -3692,6 +3701,67 @@ would sit at `ok` forever — at a third of the waiting.
   first argument is built on; exposing it would undo that argument.
 - *`maxHistBuckets` stays constant.* It guards §23's accuracy rather than the
   operator's memory, and §47 set it from what real metrics need.
+
+### 49. Five promises the code did not keep
+
+> **In one line:** Reading the documentation as a list of claims and testing
+> each one found five that were false, all on ordinary paths and all behind a
+> passing test suite.
+
+Every one of these was already documented as working. The tests passed because
+they covered the cases somebody had thought of, and each of these sits just
+beside one.
+
+**A mistyped field ended the batch.** §25 says a bad event costs exactly
+itself, and that a *syntax* error ends the stream because there is nothing
+sound to resync to. `"value":"1"` is not a syntax error: the object is
+well-formed and its end is known. The parser reported both the same way, so
+one producer sending a string cost every event behind it — in a batch of 100
+with the second one mistyped, 98 good events. The parser now notes the first
+mistyped field, reads the object to its end, and returns a `fieldError` with
+the number of bytes consumed. Syntax errors still win if both are present, and
+`parseEvent` still refuses exactly what `encoding/json` refuses (§30).
+
+**A snapshot could be written that could not be read.** Restore refuses a file
+over `maxSnapshotBytes`; nothing checked on the way out. §32's 9 MB for a full
+store is for narrow metrics, and §47 showed that width is what costs. Measured:
+10 000 metrics reporting 1 ms – 1 s latencies in every bucket, under a third of
+the default cap, encode to 282 MiB. Both generations were written with no
+failure counted and a fresh age, and the next start loaded nothing.
+
+Such a write is now refused before the disk is touched, so
+`snapshot.write_failures` rises and `snapshot.age_seconds` climbs. **This makes
+the loss visible; it does not make that store persistent.** The snapshot left
+on disk is readable but goes stale within a window. Raising the limit would
+only move the line, because the worst case is gigabytes held in memory every
+ten seconds; the real answer for a store that size is a streaming format, and
+the lever until then is §48's cap.
+
+**The final snapshot could arrive after the kill.** It was taken once the drain
+finished. The drain may take `shutdownGrace`, 15 seconds, and `docker stop`
+sends SIGKILL after 10, so one slow upload was enough to lose everything since
+the last periodic snapshot. There is now one at the start of the drain as well
+as one at the end. Shortening the drain instead was the alternative, and would
+have cut off legitimate slow uploads to suit one supervisor's default. What
+remains exposed is what in-flight requests add during a drain that is then
+killed.
+
+**A second Ctrl-C did nothing.** §15 promised it kills. `NotifyContext` goes on
+catching signals until its `stop` is called, and `stop` was deferred to the end
+of `main`, after the drain it was meant to escape.
+
+**A malformed query string widened the query.** `url.Query()` discards what it
+cannot decode. `?name=disk.used%` therefore named nothing, and returned the
+whole store under a 200 — the outcome §11 and §28 exist to prevent. All three
+read endpoints now answer 400.
+
+**What this deliberately does not do.**
+
+- *`/ingest` still answers a mistyped field with `invalid JSON`.* One event is
+  the whole request there, so nothing else is at stake.
+- *Unknown parameters are still ignored.* `?windw=30s` is a typo rather than a
+  string that cannot be read, and refusing it would break callers that add
+  their own, such as cache busters.
 
 ## Testing
 
