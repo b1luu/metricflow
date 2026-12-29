@@ -632,7 +632,14 @@ func TestForToleratesTickerJitter(t *testing.T) {
 		{30 * time.Second, 29 * time.Second, StatePending},
 		{5 * time.Minute, 5*time.Minute - time.Second, StatePending},
 
-		// Between two checks: wait for the later one.
+		{20 * time.Second, 19901 * time.Millisecond, StateFiring},
+		{20 * time.Second, 19900 * time.Millisecond, StatePending},
+
+		// Between two checks: wait for the later one, however close the
+		// earlier one came.
+		{20500 * time.Millisecond, 20*time.Second + time.Millisecond, StatePending},
+		{21 * time.Second, 20*time.Second + 5*time.Millisecond, StatePending},
+		{21 * time.Second, 30*time.Second - 5*time.Millisecond, StateFiring},
 		{25 * time.Second, 20 * time.Second, StatePending},
 		{25 * time.Second, 20*time.Second + time.Millisecond, StatePending},
 		{25 * time.Second, 30*time.Second - time.Millisecond, StateFiring},

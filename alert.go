@@ -201,8 +201,9 @@ func evaluate(r Rule, a Agg, ok bool) (State, float64) {
 }
 
 // maxForSlack is the most a breach may fall short of For and still count as
-// having held it.
-const maxForSlack = time.Second
+// having held it. Tickers measured under load were off by microseconds, so
+// this is generous, and still far too short to reach a different check.
+const maxForSlack = 100 * time.Millisecond
 
 // held reports whether a breach that has lasted d satisfies For.
 //
