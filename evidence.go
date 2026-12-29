@@ -54,6 +54,11 @@ func latestBucket(now time.Time) int64 {
 // sorted later, once the lock is gone (§23).
 func evidenceFrom(r Rule, now time.Time, series map[int64]*Agg) evidence {
 	e := evidence{rule: r, now: now, cutoff: windowStart(now, r.lookback())}
+	if r.additive() && r.wantsLess() {
+		// Such a rule trusts only finished buckets, and a window under ten
+		// seconds may not reach one. Without this it would wait for ever.
+		e.cutoff = min(e.cutoff, windowStart(now, bucketWidth))
+	}
 	for start, a := range series {
 		if start < e.cutoff || start > latestBucket(now) {
 			continue

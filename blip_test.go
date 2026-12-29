@@ -412,3 +412,138 @@ func TestAClockGoingBackDoesNotHoldAnAlert(t *testing.T) {
 		})
 	}
 }
+
+// A window shorter than a bucket can hold nothing but the bucket still
+// filling, which a rule on too little does not trust. It must look at the last
+// finished one instead of waiting for one that never comes.
+func TestTooLittleOverAShortWindowStillFires(t *testing.T) {
+	for _, window := range []time.Duration{time.Second, 5 * time.Second, 9 * time.Second, 10 * time.Second} {
+		for _, offset := range checkOffsets {
+			r := Rule{Stat: StatCount, Op: OpLT, Value: 50, Window: window, For: 30 * time.Second}
+			trickle := func(sec float64) []float64 {
+				if onTheSecond(sec) {
+					return []float64{1}
+				}
+				return nil
+			}
+			if at := firstIn(watch(t, r, trickle, offset, 0, 90*time.Second), StateFiring, offset); at < 0 {
+				t.Errorf("count, window %s, checks at +%s: never fired", window, offset)
+			}
+
+			r.Stat = StatIncrease
+			flat := counter(func(float64) float64 { return 0 })
+			if at := firstIn(watch(t, r, flat, offset, 0, 90*time.Second), StateFiring, offset); at < 0 {
+				t.Errorf("increase, window %s, checks at +%s: never fired", window, offset)
+			}
+		}
+	}
+}
+
+// The same window must not turn a bucket that has only just begun into a lull.
+func TestTooLittleOverAShortWindowIgnoresTheFillingBucket(t *testing.T) {
+	r := Rule{Stat: StatCount, Op: OpLT, Value: 50, Window: 5 * time.Second, For: 30 * time.Second}
+	healthy := func(float64) []float64 { return []float64{1} } // 100 a bucket
+	for _, offset := range checkOffsets {
+		if at := firstIn(watch(t, r, healthy, offset, 0, 200*time.Second), StateFiring, offset); at >= 0 {
+			t.Errorf("checks at +%s: fired at %s on healthy traffic", offset, at)
+		}
+	}
+}
+
+// for is counted in whole buckets, and never in none: without that floor, a
+// for under ten seconds would fire on the event that started it.
+func TestAShortForStillNeedsANewerBucket(t *testing.T) {
+	r := Rule{Stat: StatMax, Op: OpGT, Value: 100, For: 5 * time.Second}
+	blip := steady(func(sec float64) float64 { return pick(sec == 75, 900, 20) })
+	if at := firstIn(watch(t, r, blip, 3*time.Second, 0, 200*time.Second), StateFiring, 0); at >= 0 {
+		t.Error("one sample fired a rule with for: 5s")
+	}
+}
+
+// Buckets are ten seconds apart, so for: 25s asks for one 20s newer. Asking
+// for 25 would really ask for 30, and so for longer than the rule did.
+func TestForIsRoundedDownToWholeBuckets(t *testing.T) {
+	s := newStore()
+	recordAll(t, s, "m", []at{{0, 900}, {10000, 900}, {20000, 900}})
+	r := Rule{Stat: StatMax, Op: OpGT, Value: 100}
+	mark := counterT0.Unix()
+	for hold, want := range map[time.Duration]bool{
+		10 * time.Second: true, 20 * time.Second: true, 25 * time.Second: true,
+		29 * time.Second: true, 30 * time.Second: false,
+	} {
+		r.For = hold
+		if got := evidenceAt(s, "m", r, 30000).lasted(mark); got != want {
+			t.Errorf("for %s with a bucket 20s newer: %v, want %v", hold, got, want)
+		}
+	}
+}
+
+// The guarantee behind the fix, over whole histories instead of single
+// windows: however uneven the data, a window that goes on breaching fires.
+func TestAWindowThatKeepsBreachingAlwaysFires(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	stats := []Stat{StatAvg, StatMax, StatMin, StatCount, StatP50, StatP90, StatP99, StatIncrease}
+	ops := []Op{OpGT, OpGTE, OpLT, OpLTE}
+	fired := map[Stat]int{}
+
+	for i := 0; i < 1500; i++ {
+		r := Rule{Stat: stats[i%len(stats)], Op: ops[rng.IntN(len(ops))],
+			Window: time.Duration(1+rng.IntN(60)) * time.Second,
+			For:    time.Duration(1+rng.IntN(45)) * time.Second}
+		if r.additive() && r.wantsLess() {
+			// Under ten seconds the verdict can come from a bucket that has
+			// only just begun, next to a finished one with plenty in it. Not
+			// firing is right there: see the short window tests.
+			r.Window = max(r.Window, bucketWidth)
+		}
+		every := 1 + rng.IntN(80) // tenths of a second between reports
+		burst := 1 + rng.IntN(5)
+		thin := rng.Float64() * 0.7
+		r.Value = 50
+		if r.additive() {
+			r.Value = float64(rng.IntN(200))
+		}
+		total, n := 0.0, 0
+		f := func(sec float64) []float64 {
+			if n++; n%every != 0 || rng.Float64() < thin {
+				return nil
+			}
+			out := make([]float64, burst)
+			for j := range out {
+				out[j] = 50 + rng.NormFloat64()*20
+				if r.Stat == StatIncrease {
+					total += float64(rng.IntN(4))
+					out[j] = total
+				}
+			}
+			return out
+		}
+
+		// Every check needs newer evidence than the one that began it. That
+		// is due once For and the whole window have passed, plus a bucket
+		// for rounding at each end.
+		states := watch(t, r, f, time.Duration(rng.IntN(100))*100*time.Millisecond, 0, 250*time.Second)
+		limit := int((r.For+r.Window)/evalInterval) + 4
+		pending := 0
+		for _, st := range states {
+			switch st {
+			case StatePending:
+				pending++
+			case StateFiring:
+				fired[r.Stat]++
+				pending = 0
+			default:
+				pending = 0
+			}
+			if pending > limit {
+				t.Fatalf("%s %s %v, window %s, for %s: still pending after %d checks\n%v",
+					r.Stat, r.Op, r.Value, r.Window, r.For, pending, states)
+			}
+		}
+	}
+	for _, st := range stats {
+		if fired[st] < 50 {
+			t.Errorf("%s fired at only %d checks; the test proves little", st, fired[st])
+		}
+	}
+}
