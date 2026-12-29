@@ -3916,11 +3916,21 @@ or when new events arrive, and is gone within about 80 seconds.
 - *A restart that climbs back past half before the next sample* reads low.
 - *A small swap across a bucket boundary, or at a bucket's start,* reads high
   by the size of the swap.
-- *A swap on a counter still in single figures* can fall below half, and reads
-  as a restart. The error is at most the value it fell to.
-- *Two hosts sharing a counter name* look like constant restarts, and read far
-  higher than either. They were wrong under `max - min` too. Each host needs
-  its own name.
+- *A swap that falls below half* reads as a restart, and high by the value it
+  fell from. That takes a counter which doubled between the two readings: one
+  that is still small, or a busy one just after a restart. 0, 8, 3, 9 reads as
+  17 rather than 9.
+- *Two processes sharing a counter name* look like constant restarts, and each
+  switch back to the larger one adds its whole total. Two hosts do this all the
+  time, and **a rolling deploy does it briefly** if the old process reports
+  again after the new one has started. 100002, 0, 100003 reads as 100,003. That
+  was wrong under `max - min` too, but it now repeats with every switch. Each
+  process needs its own name, or the old one must stop reporting first.
+- *Late events around a restart* can hide a rise. If 5000 arrives after the
+  zero that followed it, it is in the middle and ignored, and the climb to it
+  is lost. Without a restart in the same bucket, nothing is lost.
+- *Two values in one millisecond* are taken in the order they arrive if the
+  second is higher. Clients that stamp whole seconds meet this around a restart.
 - *A gauge* has no increase. The number is not even the sum of its rises.
 - *`/stats` still reports `min` and `max`,* so a client subtracting them sees
   the old answer.
