@@ -765,6 +765,9 @@ ok/nodata ──breach──> pending ──held for For──> firing
 - **`For` has no upper bound** (unlike `Window`, §11): it counts how long a
   breach persisted across evaluations, which is unrelated to how much data
   is retained. A five-minute `For` over a sixty-second window is coherent.
+- **`For` is met on a check, with a second's grace.** It is compared at each
+  evaluation, not timed on its own, and the comparison forgives a small
+  shortfall because the ticker is not exact (§51).
 
 ### 19. The load harness is `go test -bench`, not a separate load generator
 
@@ -3840,6 +3843,25 @@ old and new rules are `==` (§44), and pointers to equal thresholds are not.
 
 The cost is that a file relying on the old behaviour now stops startup. On a
 reload it is refused, and the running rules stay.
+
+**`for` often waited one check too many.** §18 compares how long a breach has
+lasted with `For` at each evaluation, which assumes evaluations land exactly
+ten seconds apart. They land a little either side. Two checks 19.999s apart
+did not satisfy `for: 20s`, so the rule waited for a third: in a hundred
+simulated alerters, seventy fired a check late.
+
+A breach now counts as held if it falls short by less than a second, and by
+less than a tenth of `For`. Both bounds are strict, so `for: 30s` does not fire
+at exactly 29s. Rounding to the nearest check would be simpler, but a check
+delayed by a few seconds would then round up to a duration that never passed.
+
+Two limits remain:
+
+- A `for` just above a multiple of ten, such as 21s, may fire at 20s or at 30s
+  depending on jitter. Before, it always waited for 30s.
+- Buckets are ten seconds wide too, and jitter also decides which side of a
+  bucket boundary a check falls on. If checks land within a few milliseconds of
+  one, the newest bucket can be a check late in arriving, and so can the alert.
 
 ## Testing
 

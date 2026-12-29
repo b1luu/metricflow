@@ -166,6 +166,12 @@ A rule may set `For`, requiring the breach to hold that long before it counts;
 until then it sits in `pending` and logs nothing, so a metric flapping across
 its threshold never raises an alert at all.
 
+Rules are checked every 10 seconds, so `for` takes effect on a check: `25s`
+waits for the one at 30. Use multiples of 10. Up to a second of shortfall is
+forgiven, because checks do not land exactly 10 seconds apart, so a value just
+above a multiple, such as `21s`, can fire on either the check at 20 or the one
+at 30.
+
 Rules compare `avg`, `max`, `min`, `count`, or a percentile (`p50`/`p90`/`p99`).
 For latency, a percentile is usually the right choice: a `max` rule fires on a
 single unlucky request, while an `avg` rule stays quiet even when a real
