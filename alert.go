@@ -224,6 +224,8 @@ func (r Rule) held(d time.Duration) bool {
 //
 // Pure, like evaluate: everything it needs is an argument, so the whole
 // ok -> pending -> firing walk is table-testable without a clock or a lock.
+// It knows only about time. Whether the breach went on, or merely stayed in
+// the window, is evidence.lasted's question (§51).
 //
 //	           breach                held for For
 //	ok/nodata ────────> pending ──────────────────> firing
@@ -264,6 +266,10 @@ type AlertState struct {
 	// rule is the definition this state is about. The name alone does not
 	// say: a reload can keep a name and change everything it means.
 	rule Rule
+
+	// mark is the newest bucket that breached when the rule went pending.
+	// Only meaningful while it is (§51).
+	mark int64
 }
 
 // Alerter evaluates a fixed set of rules against a Store on demand.
@@ -322,7 +328,7 @@ func (a *Alerter) evaluateAll(now time.Time) {
 	for _, r := range rules {
 		// Read the store outside a.mu - it has its own lock, and nesting
 		// the two would be a deadlock waiting to happen.
-		agg, ok := a.store.aggFor(r.Metric, windowStart(now, r.lookback()))
+		agg, ok, ev := a.store.ruleWindow(r, now)
 		want, value := evaluate(r, agg, ok)
 
 		a.mu.Lock()
@@ -338,6 +344,23 @@ func (a *Alerter) evaluateAll(now time.Time) {
 		}
 		from := st.State
 		state := applyFor(r, now, st.State, st.Since, want)
+		switch {
+		case state == StatePending && from != StatePending:
+			st.mark = ev.mark()
+		case from == StatePending && st.mark > latestBucket(now):
+			// The clock went back. Nothing recorded from now on could be
+			// newer than this mark, so hold again from here.
+			if state == StateFiring {
+				state = StatePending
+			}
+			if state == StatePending {
+				st.mark, st.Since = ev.mark(), now
+			}
+		case state == StateFiring && from == StatePending && !ev.lasted(st.mark):
+			// For has passed, but only because the window still holds what
+			// started it. Wait for newer evidence, or for it to leave.
+			state = StatePending
+		}
 		changed := from != state
 		if changed {
 			st.State = state

@@ -144,9 +144,9 @@ func TestABreachingWindowHasABreachingBucket(t *testing.T) {
 			recordAll(t, s, "m", []at{{rng.Int64N(check + 1), math.Round(level + spread*rng.NormFloat64())}})
 		}
 
-		r := Rule{Stat: stats[rng.IntN(len(stats))], Op: ops[rng.IntN(len(ops))]}
+		r := Rule{Metric: "m", Stat: stats[rng.IntN(len(stats))], Op: ops[rng.IntN(len(ops))]}
 		now := counterT0.Add(time.Duration(check) * time.Millisecond)
-		agg, ok := s.aggFor("m", windowStart(now, window))
+		agg, ok, _ := s.ruleWindow(r, now)
 		if !ok {
 			continue
 		}

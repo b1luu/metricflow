@@ -715,9 +715,16 @@ func TestAnnounce(t *testing.T) {
 
 // End to end through the alerter: a breach sits in pending, gets promoted
 // once For elapses, and only the promotion is announced.
+//
+// Each check gets a fresh sample. This used to record one and expect it to
+// fire 40s later, which is a blip rather than a breach that held (§51).
 func TestAlerterHoldsPendingUntilFor(t *testing.T) {
 	s := newStore()
-	seedBucket(s, "cpu.load", bucketAt(0), &Agg{Count: 1, Sum: 9, Min: 9, Max: 9})
+	breach := func(at time.Time) {
+		if err := s.record(at, Event{Name: "cpu.load", Value: 9, TS: at.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	t0 := time.Now()
 	a, err := newAlerter(t0, s, []Rule{
@@ -728,6 +735,7 @@ func TestAlerterHoldsPendingUntilFor(t *testing.T) {
 	}
 
 	// First breach: pending, and silent.
+	breach(t0.Add(time.Second))
 	quiet := captureLog(t, func() { a.evaluateAll(t0.Add(time.Second)) })
 	if st := a.Snapshot()[0]; st.State != StatePending {
 		t.Fatalf("State = %q, want %q", st.State, StatePending)
@@ -737,12 +745,14 @@ func TestAlerterHoldsPendingUntilFor(t *testing.T) {
 	}
 
 	// Still breaching but not long enough: no change, still silent.
+	breach(t0.Add(20 * time.Second))
 	a.evaluateAll(t0.Add(20 * time.Second))
 	if st := a.Snapshot()[0]; st.State != StatePending {
 		t.Errorf("State = %q, want it still %q", st.State, StatePending)
 	}
 
 	// Past For: promoted, and announced.
+	breach(t0.Add(40 * time.Second))
 	loud := captureLog(t, func() { a.evaluateAll(t0.Add(40 * time.Second)) })
 	if st := a.Snapshot()[0]; st.State != StateFiring {
 		t.Fatalf("State = %q, want %q", st.State, StateFiring)

@@ -21,6 +21,33 @@ type evidence struct {
 	buckets []bucketAgg // the buckets that hold data, oldest first
 }
 
+// ruleWindow reads what one rule needs to be judged: its window merged into one
+// aggregate and, for a rule with For, the buckets behind it. Both come from
+// under one lock, so the buckets are the ones that made the verdict.
+func (s *Store) ruleWindow(r Rule, now time.Time) (agg Agg, ok bool, e evidence) {
+	sh := s.shardFor(r.Metric)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	series := sh.aggs[r.Metric]
+	cutoff := windowStart(now, r.lookback())
+	agg, ok = mergeBuckets(series, cutoff)
+	if r.Stat == StatIncrease {
+		agg.path = pathOver(series, cutoff)
+	}
+	if ok && r.For > 0 {
+		e = evidenceFrom(r, now, series)
+	}
+	return agg, ok, e
+}
+
+// latestBucket is the newest bucket an event could be filed under now, given
+// the clock skew ingest allows (§16). Anything past it was recorded before the
+// clock went back.
+func latestBucket(now time.Time) int64 {
+	return now.Add(bucketWidth).Truncate(bucketWidth).Unix()
+}
+
 // evidenceFrom copies what judging r bucket by bucket needs. It must be
 // called with the shard locked, so that it describes the same moment as the
 // merged window. Histograms are copied only for the stats that read them, and
@@ -28,7 +55,7 @@ type evidence struct {
 func evidenceFrom(r Rule, now time.Time, series map[int64]*Agg) evidence {
 	e := evidence{rule: r, now: now, cutoff: windowStart(now, r.lookback())}
 	for start, a := range series {
-		if start < e.cutoff {
+		if start < e.cutoff || start > latestBucket(now) {
 			continue
 		}
 		c := *a
@@ -165,4 +192,34 @@ func (e evidence) breachesAfter(start int64) bool {
 	}
 	merged, ok := mergeBuckets(newer, start+1)
 	return ok && e.rule.breached(e.rule.statValue(merged))
+}
+
+// mark is where a breach's evidence stood when the rule went pending. If no
+// bucket stands out, which float rounding can cause, it is the newest there
+// is: asking for a little more is the safe side to err on.
+func (e evidence) mark() int64 {
+	if start, ok := e.newestBreach(); ok {
+		return start
+	}
+	if n := len(e.buckets); n > 0 {
+		return e.buckets[n-1].start
+	}
+	return e.now.Truncate(bucketWidth).Unix()
+}
+
+// lasted reports whether a breach first marked at one bucket has gone on
+// since, for as long as the rule asks. Two things have to be true, because
+// each alone lets a blip through:
+//
+//   - A bucket at least For newer breaches on its own. A blip leaves no such
+//     bucket, but one ordinary outlier can.
+//   - Everything newer than the mark breaches together. One outlier is not
+//     enough for that, unless there is little else.
+//
+// Buckets are ten seconds apart, so For is rounded down to that, and is never
+// less than one bucket.
+func (e evidence) lasted(mark int64) bool {
+	newest, ok := e.newestBreach()
+	need := max(e.rule.For.Truncate(bucketWidth), bucketWidth)
+	return ok && newest-mark >= int64(need/time.Second) && e.breachesAfter(mark)
 }

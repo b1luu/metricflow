@@ -1844,11 +1844,12 @@ func v3Events(t *testing.T) *Store {
 
 func increaseOf(t *testing.T, s *Store, name string, now time.Time) float64 {
 	t.Helper()
-	agg, ok := s.aggFor(name, windowStart(now, window))
+	r := Rule{Metric: name, Stat: StatIncrease}
+	agg, ok, _ := s.ruleWindow(r, now)
 	if !ok {
 		t.Fatalf("%s has no data", name)
 	}
-	return Rule{Stat: StatIncrease}.statValue(agg)
+	return r.statValue(agg)
 }
 
 func pathsKnown(s *Store) (known, unknown int) {

@@ -98,7 +98,8 @@ func increaseAt(t *testing.T, s *Store, name string, ms int64, r Rule) (State, f
 	t.Helper()
 	r.Stat = StatIncrease
 	now := counterT0.Add(time.Duration(ms) * time.Millisecond)
-	agg, ok := s.aggFor(name, windowStart(now, r.lookback()))
+	r.Metric = name
+	agg, ok, _ := s.ruleWindow(r, now)
 	return evaluate(r, agg, ok)
 }
 
