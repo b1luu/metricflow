@@ -184,9 +184,8 @@ once newer data is bad as well. That has consequences for choosing it:
   so they can fire one check later.
 
 Rules are checked every 10 seconds, so `for` takes effect on a check: `25s`
-waits for the one at 30. Use multiples of 10. Up to a second of shortfall is
-forgiven, because checks do not land exactly 10 seconds apart. So `20.5s` fires
-on the check at 20, and `21s` on either that one or the one at 30.
+waits for the one at 30. Use multiples of 10. A shortfall under 100ms is
+forgiven, because checks do not land exactly 10 seconds apart.
 
 Rules compare `avg`, `max`, `min`, `count`, or a percentile (`p50`/`p90`/`p99`).
 For latency, a percentile is usually the right choice: a `max` rule fires on a

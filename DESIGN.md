@@ -767,7 +767,7 @@ ok/nodata ──breach──> pending ──held for For──> firing
 - **`For` has no upper bound** (unlike `Window`, §11): it counts how long a
   breach persisted across evaluations, which is unrelated to how much data
   is retained. A five-minute `For` over a sixty-second window is coherent.
-- **`For` is met on a check, with a second's grace.** It is compared at each
+- **`For` is met on a check, with 100ms of grace.** It is compared at each
   evaluation, not timed on its own, and the comparison forgives a small
   shortfall because the ticker is not exact (§51).
 
@@ -3870,16 +3870,15 @@ ten seconds apart. They land a little either side. Two checks 19.999s apart
 did not satisfy `for: 20s`, so the rule waited for a third: in a hundred
 simulated alerters, seventy fired a check late.
 
-A breach now counts as held if it falls short by less than a second, and by
-less than a tenth of `For`. Both bounds are strict, so `for: 30s` does not fire
-at exactly 29s. Rounding to the nearest check would be simpler, but a check
+A breach now counts as held if it falls short by less than 100ms, and by less
+than a tenth of `For`. That is far more than the jitter, which measured in
+microseconds even under load, and far less than the gap between checks. It was
+first a second, which was enough to fire `for: 20.5s` at 20s. Rounding to the nearest check would be simpler, but a check
 delayed by a few seconds would then round up to a duration that never passed.
 
 Three limits remain:
 
-- A `for` less than a second above a multiple of ten now fires on that
-  multiple: 20.5s fires at 20s, where it used to wait for 30s. At exactly 21s,
-  jitter decides.
+- A `for` less than 100ms above a multiple of ten fires on that multiple.
 - Jitter also decides which side of a bucket boundary a check falls on. If
   checks land almost exactly on one, the oldest bucket drops in and out of the
   window. An average barely notices. A `count` near its threshold can swing
