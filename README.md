@@ -176,7 +176,8 @@ once newer data is bad as well. That has consequences for choosing it:
 - A steady problem fires on time. A noisy or sparse one may take up to a window
   longer.
 - On a metric with little traffic, a normal slow request can still confirm a
-  blip on `p99`. Prefer `p90` or a longer `for` there.
+  blip on `p99`, and so can a stray event on a `count` or `increase` with a low
+  threshold. Prefer `p90`, a higher threshold or a longer `for` there.
 - Two separate problems at least `for` apart in one window count as one that
   keeps coming back, and fire.
 - `count` and `increase` rules using `<` or `<=` judge only finished buckets,

@@ -3965,16 +3965,24 @@ The rise from one bucket to the next belongs to the later one, which saw it.
 
 *Too little* needs more care, since a bucket that has just begun always holds
 too little. `count` and `increase` rules with `<` or `<=` use finished buckets
-only. For `count`, a finished bucket with no data is a zero, or a rule waiting
+only, and always at least the last one, since a window under ten seconds may not
+reach it. For `count`, a finished bucket with no data is a zero, or a rule waiting
 for traffic to stop could never see it.
 
 **Why this cannot lose a real problem.** If a window breaches, some bucket in it
 does: an average cannot be above a line every part of it is below, and the same
 goes for the other stats. So while a problem lasts, newer breaching buckets keep
 arriving. The mark itself leaves the window in the end, and then "everything
-newer" is the whole window. A steady problem fires exactly when it used to. A
-noisy one waits for a check that catches it, at worst about a window longer. A
-test holds this to 20,000 random windows.
+newer" is the whole window. A problem reporting steadily through every bucket
+fires when it used to. A noisy, sparse or batched one waits for a check that
+catches it, at worst about a window longer. Tests hold this to 20,000 random
+windows, and to 1,500 random rules run over whole histories. The first version
+only had the former, never varied the window's length, and could leave a rule on
+too little with a window under ten seconds pending for ever.
+
+The exception is a rule on too little whose window is that short. The bucket
+still filling can look too low beside a healthy finished one, and then the rule
+rightly stays pending.
 
 **What was not done.** Shortening the windows of the built-in rules would have
 fixed those and left the trap for everyone who writes their own. Waiting for
@@ -4000,6 +4008,15 @@ later.
 
   Before, every blip fired. At five requests a second a bucket holds fifty, and
   the slowest of them *is* its p99. `p90` or a longer `for` suits such a metric.
+
+  A `count` or `increase` with a low threshold has the same trouble when events
+  are rare. Under `count > 10`, twenty events and then one more 35 seconds later
+  can fire, because the one lands in a bucket too young to be held to much.
+- *Checks that land on a bucket boundary* can fire a check late, for any stat.
+  Within 2ms of one, about a quarter did in simulation. Elsewhere, none did.
+- *Judging buckets costs something.* 9,800 `p99` rules with `for` take 1.75s a
+  pass rather than 1.1s, every ten seconds, from copying each bucket's histogram
+  under the lock.
 - *Two blips `For` apart in one window fire.* From here they are one problem
   that keeps coming back.
 - *Resolving is unchanged.* A firing rule clears when its window does, up to 70
