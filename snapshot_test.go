@@ -1750,8 +1750,8 @@ func readV2(t *testing.T) []byte {
 }
 
 // Upgrading keeps the window: the old file is read, the store keeps its own
-// new key, and the next write saves that key as v3.
-func TestAV2SnapshotIsRestoredThenSavedAsV3(t *testing.T) {
+// new key, and the next write saves that key as v4.
+func TestAV2SnapshotIsRestoredThenSavedAsV4(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "snap.bin")
 	if err := os.WriteFile(path, readV2(t), 0o600); err != nil {
 		t.Fatal(err)
@@ -1791,13 +1791,255 @@ func TestAV2SnapshotIsRestoredThenSavedAsV3(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(data[:len(snapMagic)]) != snapMagic {
-		t.Error("the file was not rewritten as v3")
+		t.Error("the file was not rewritten as v4")
 	}
 	again := mustRestore(t, path, v2Written)
 	if again.key != key {
-		t.Error("the key was not saved by the first v3 write")
+		t.Error("the key was not saved by the first v4 write")
 	}
-	sameStore(t, "after the v3 restore", again, want)
+	sameStore(t, "after the v4 restore", again, want)
+}
+
+// --- v3 files, which do not record the order of values ---
+
+// v3Written is when testdata/snapshot-v3.bin was written.
+var v3Written = time.Date(2026, 1, 2, 3, 4, 25, 0, time.UTC)
+
+// readV3 returns a real v3 file, written by the code on main at d659033 (the
+// last version to write v3), for the reason readV2 gives.
+func readV3(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "snapshot-v3.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b[:len(snapMagicV3)]) != snapMagicV3 {
+		t.Fatal("setup: the fixture is not a v3 snapshot")
+	}
+	return b
+}
+
+// v3Events are the events the fixture was made from. svc.requests is a
+// counter that climbs by 18 over three buckets.
+func v3Events(t *testing.T) *Store {
+	t.Helper()
+	s := newStore()
+	for _, e := range []struct {
+		name  string
+		value float64
+		ago   int64 // seconds
+	}{
+		{"svc.latency_ms", 12.5, 0}, {"svc.latency_ms", 40, 0}, {"svc.latency_ms", 900, 0},
+		{"svc.delta", -3, 0}, {"svc.delta", 0, 0}, {"svc.delta", 7, 0},
+		{"svc.requests", 100, 20}, {"svc.requests", 105, 18},
+		{"svc.requests", 111, 10}, {"svc.requests", 118, 2},
+	} {
+		ev := Event{Name: e.name, Value: e.value, TS: v3Written.UnixMilli() - e.ago*1000}
+		if err := s.record(v3Written, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func increaseOf(t *testing.T, s *Store, name string, now time.Time) float64 {
+	t.Helper()
+	agg, ok := s.aggFor(name, windowStart(now, window))
+	if !ok {
+		t.Fatalf("%s has no data", name)
+	}
+	return Rule{Stat: StatIncrease}.statValue(agg)
+}
+
+func pathsKnown(s *Store) (known, unknown int) {
+	for _, series := range storeDump(s) {
+		for _, a := range series {
+			if a.path.known() {
+				known++
+			} else {
+				unknown++
+			}
+		}
+	}
+	return known, unknown
+}
+
+// Upgrading keeps the window and the key. The old buckets never said what
+// order their values came in, and that has to stay true however many times
+// they are saved, or a guess would be read back as a fact.
+func TestAV3SnapshotIsRestoredThenSavedAsV4(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	data := readV3(t)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, hdr, err := decodeSnapshot(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := v3Events(t)
+	s := newStore()
+	sn := newSnapshotter(s, path)
+	if res := sn.restore(v3Written); res.from != path || len(res.problems) != 0 {
+		t.Fatalf("from = %q, problems = %v; want the v3 file loaded", res.from, res.problems)
+	}
+	check := func(when string, s *Store) {
+		t.Helper()
+		sameStore(t, when, s, want)
+		if s.key != hdr.key || s.key == (shardKey{}) {
+			t.Errorf("%s: the file's shard key was not kept", when)
+		}
+		if known, unknown := pathsKnown(s); known != 0 || unknown == 0 {
+			t.Errorf("%s: %d buckets claim an order the file never recorded", when, known)
+		}
+		if got := increaseOf(t, s, "svc.requests", v3Written); got != 18 {
+			t.Errorf("%s: increase = %v, want 18", when, got)
+		}
+	}
+	check("after the v3 restore", s)
+
+	if err := sn.write(v3Written); err != nil {
+		t.Fatal(err)
+	}
+	if data, err = os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if string(data[:len(snapMagic)]) != snapMagic || snapMagic == snapMagicV3 {
+		t.Error("the file was not rewritten as v4")
+	}
+	check("after the v4 restore", mustRestore(t, path, v3Written))
+}
+
+// Counting carries on across the upgrade, in the bucket that was open when
+// the file was written and in the ones after it.
+func TestCountersCarryOnAfterAV3Restore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	if err := os.WriteFile(path, readV3(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := mustRestore(t, path, v3Written)
+	send := func(after time.Duration, v float64) time.Time {
+		now := v3Written.Add(after)
+		if err := s.record(now, Event{Name: "svc.requests", Value: v, TS: now.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+		return now
+	}
+
+	if got := increaseOf(t, s, "svc.requests", send(time.Second, 120)); got != 20 {
+		t.Errorf("same bucket: increase = %v, want 20", got)
+	}
+	if got := increaseOf(t, s, "svc.requests", send(6*time.Second, 125)); got != 25 {
+		t.Errorf("next bucket: increase = %v, want 25", got)
+	}
+	if got := increaseOf(t, s, "svc.requests", send(7*time.Second, 1)); got != 26 {
+		t.Errorf("a reset after the upgrade: increase = %v, want 26", got)
+	}
+
+	// Once the old buckets age out, nothing is left to guess about.
+	later := send(82*time.Second, 9)
+	s.sweep(later)
+	series := storeDump(s)["svc.requests"]
+	for key, a := range series {
+		if !a.path.known() {
+			t.Errorf("bucket %d is still of unknown order after 82s", key)
+		}
+	}
+}
+
+// What a restart is for: the same answer before and after it.
+func TestTheOrderOfValuesSurvivesARestart(t *testing.T) {
+	now := time.Now()
+	s := newStore()
+	for i, v := range []float64{5000, 5010, 0, 7} {
+		ev := Event{Name: "c", Value: v, TS: now.UnixMilli() + int64(i)}
+		if err := s.record(now, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "snap.bin")
+	if err := newSnapshotter(s, path).write(now); err != nil {
+		t.Fatal(err)
+	}
+
+	again := mustRestore(t, path, now)
+	if got := increaseOf(t, again, "c", now); got != 17 {
+		t.Errorf("increase = %v after a restart, want 17 as before it", got)
+	}
+	before, after := storeDump(s)["c"], storeDump(again)["c"]
+	for key, a := range before {
+		if b := after[key]; b == nil || b.path != a.path {
+			t.Errorf("bucket %d came back as %+v, want path %+v", key, b, a.path)
+		}
+	}
+}
+
+// A path that could not have been recorded is refused, even with a valid
+// checksum: it would otherwise reach an alert as a rise that never happened.
+func TestAnImpossiblePathIsRefused(t *testing.T) {
+	key := time.Now().Truncate(bucketWidth).Unix()
+	ms := key * 1000
+	good := path{first: 2, last: 8, firstTS: ms + 10, lastTS: ms + 9999, rise: 6}
+	encode := func(p path) []byte {
+		s := newStore()
+		seedBucket(s, "c", key, &Agg{Count: 3, Sum: 12, Min: 2, Max: 8, path: p})
+		return s.snapshot(time.Now())
+	}
+	if _, _, err := decodeSnapshot(encode(good)); err != nil {
+		t.Fatalf("setup: a possible path was refused: %v", err)
+	}
+	if _, _, err := decodeSnapshot(encode(path{})); err != nil {
+		t.Fatalf("an unknown order was refused: %v", err)
+	}
+
+	nan, inf := math.NaN(), math.Inf(1)
+	for why, change := range map[string]func(*path){
+		"first is NaN":              func(p *path) { p.first = nan },
+		"last is infinite":          func(p *path) { p.last = inf },
+		"rise is NaN":               func(p *path) { p.rise = nan },
+		"rise is infinite":          func(p *path) { p.rise = inf },
+		"rise is negative":          func(p *path) { p.rise = -1 },
+		"first below the minimum":   func(p *path) { p.first = 1 },
+		"last above the maximum":    func(p *path) { p.last = 9 },
+		"starts before the bucket":  func(p *path) { p.firstTS = ms - 1 },
+		"ends after the bucket":     func(p *path) { p.lastTS = ms + 10000 },
+		"ends before it starts":     func(p *path) { p.firstTS, p.lastTS = ms+20, ms+10 },
+		"unknown, but with a rise":  func(p *path) { *p = path{rise: 1} },
+		"unknown, but with a start": func(p *path) { p.lastTS = 0 },
+		"unknown, but with a value": func(p *path) { *p = path{last: 5} },
+	} {
+		p := good
+		change(&p)
+		if _, _, err := decodeSnapshot(encode(p)); err == nil {
+			t.Errorf("%s: accepted", why)
+		}
+	}
+}
+
+// Reading v3 must not mean reading it less carefully, as for v2.
+func TestADamagedV3SnapshotIsRefused(t *testing.T) {
+	good := readV3(t)
+	for i := range good {
+		bad := append([]byte(nil), good...)
+		bad[i] ^= 0x01
+		if _, _, err := decodeSnapshot(bad); err == nil {
+			t.Fatalf("a v3 snapshot with byte %d flipped was accepted", i)
+		}
+	}
+	for n := 0; n < len(good)-4; n++ {
+		bad := append([]byte(nil), good[:n]...)
+		bad = binary.LittleEndian.AppendUint32(bad, crc32.Checksum(bad, crcTable))
+		if _, _, err := decodeSnapshot(bad); err == nil {
+			t.Fatalf("a v3 snapshot cut to %d bytes and re-checksummed was accepted", n)
+		}
+	}
+
+	zeroKey := append([]byte(nil), good...)
+	copy(zeroKey[keyAt():], make([]byte, shardKeySize))
+	if _, _, err := decodeSnapshot(rechecksum(zeroKey)); err == nil {
+		t.Error("a v3 snapshot with an all-zero key was accepted")
+	}
 }
 
 // sameStore checks that two stores hold exactly the same metrics.
@@ -1846,14 +2088,14 @@ func TestADamagedV2SnapshotIsRefused(t *testing.T) {
 	}
 }
 
-// Only v2 and v3 are read. \x01 has no grid, and a later version may use the
+// Only v2, v3 and v4 are read. \x01 has no grid, and a later version may use the
 // key with a different hash.
 func TestOtherSnapshotVersionsAreRefused(t *testing.T) {
 	s := newStore()
 	recordNow(s, "svc.metric", 1)
 	good := s.snapshot(time.Now())
 
-	for _, version := range []byte{0, 1, 4} {
+	for _, version := range []byte{0, 1, 5} {
 		bad := append([]byte(nil), good...)
 		bad[len(snapMagic)-1] = version
 		_, _, err := decodeSnapshot(rechecksum(bad))

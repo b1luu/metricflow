@@ -61,7 +61,14 @@ const (
 	//
 	// \x03 added the shard key (§24). The magic also stands for the hash the
 	// key is used with, so changing sipHash or shardIndex needs a new one.
-	snapMagic = "MFSNAP\x00\x03"
+	//
+	// \x04 added each bucket's path, which is what tells a counter's rise
+	// from its reset (§51).
+	snapMagic = "MFSNAP\x00\x04"
+
+	// snapMagicV3 is the layout before paths. Read, never written: its
+	// buckets are loaded with their order unknown, and saved that way too.
+	snapMagicV3 = "MFSNAP\x00\x03"
 
 	// snapMagicV2 is the layout before the shard key. It is still read,
 	// never written: unlike a \x01 file, everything in it is still valid,
@@ -194,7 +201,14 @@ func appendBucket(b []byte, key int64, a *Agg) []byte {
 	b = binary.LittleEndian.AppendUint64(b, uint64(h.zeros))
 	b = binary.LittleEndian.AppendUint64(b, uint64(h.count))
 	b = appendHistBuckets(b, h.pos)
-	return appendHistBuckets(b, h.neg)
+	b = appendHistBuckets(b, h.neg)
+
+	// All zero if the order is unknown, which is how it is read back.
+	b = binary.LittleEndian.AppendUint64(b, math.Float64bits(a.path.first))
+	b = binary.LittleEndian.AppendUint64(b, math.Float64bits(a.path.last))
+	b = binary.LittleEndian.AppendUint64(b, uint64(a.path.firstTS))
+	b = binary.LittleEndian.AppendUint64(b, uint64(a.path.lastTS))
+	return binary.LittleEndian.AppendUint64(b, math.Float64bits(a.path.rise))
 }
 
 func appendHistBuckets(b []byte, m map[int32]int64) []byte {
@@ -223,6 +237,9 @@ type reader struct {
 	b   []byte
 	i   int
 	err error
+
+	// paths says each bucket ends with its path, as v4 writes them.
+	paths bool
 }
 
 var errTruncated = errors.New("snapshot ends mid-record")
@@ -288,7 +305,7 @@ type snapshotHeader struct {
 	written time.Time
 
 	// key is the shard key the writer used. Zero for a v2 file, which has
-	// none; a v3 file with a zero key is refused.
+	// none; a later file with a zero key is refused.
 	key shardKey
 }
 
@@ -303,13 +320,13 @@ func decodeSnapshot(b []byte) ([]snapshotMetric, snapshotHeader, error) {
 			len(b), maxSnapshotBytes)
 	}
 	// magic + written-at + grid + count + trailing checksum, which is the
-	// smallest v2 file. A v3 file also has a key, and one too short to hold
+	// smallest v2 file. Later ones also have a key, and one too short to hold
 	// it fails in the reader.
 	if len(b) < len(snapMagic)+8+4+4+4 {
 		return nil, zero, errors.New("snapshot is too short to be one")
 	}
 	magic := string(b[:len(snapMagic)])
-	if magic != snapMagic && magic != snapMagicV2 {
+	if magic != snapMagic && magic != snapMagicV3 && magic != snapMagicV2 {
 		return nil, zero, errors.New("not a snapshot, or written by a different version")
 	}
 
@@ -320,11 +337,12 @@ func decodeSnapshot(b []byte) ([]snapshotMetric, snapshotHeader, error) {
 		return nil, zero, fmt.Errorf("snapshot checksum is %08x, want %08x", got, want)
 	}
 
-	r := &reader{b: body, i: len(snapMagic)}
+	hasKey := magic != snapMagicV2
+	r := &reader{b: body, i: len(snapMagic), paths: magic == snapMagic}
 
 	hdr := snapshotHeader{written: time.UnixMilli(int64(r.uint64()))}
 	grid := r.uint32()
-	if magic == snapMagic {
+	if hasKey {
 		var key [shardKeySize]byte
 		copy(key[:], r.take(shardKeySize))
 		hdr.key = shardKeyFromBytes(key)
@@ -336,7 +354,7 @@ func decodeSnapshot(b []byte) ([]snapshotMetric, snapshotHeader, error) {
 
 	// No real key is all zeros, so this file was not written properly, and
 	// adopting it would make shard assignment predictable to everyone.
-	if magic == snapMagic && hdr.key == (shardKey{}) {
+	if hasKey && hdr.key == (shardKey{}) {
 		return nil, zero, errors.New("snapshot has an all-zero shard key")
 	}
 
@@ -441,7 +459,46 @@ func readBucket(r *reader) (int64, *Agg) {
 	a.h.count = int64(r.uint64())
 	a.h.pos = readHistBuckets(r)
 	a.h.neg = readHistBuckets(r)
+	if r.paths {
+		a.path = readPath(r, key, a)
+	}
 	return key, a
+}
+
+// readPath reads a bucket's path, refusing one that no run of events could
+// have left behind. Every other field here feeds a number someone reads; this
+// one feeds only alerts, so damage would show up as an increase that never
+// happened.
+func readPath(r *reader, key int64, a *Agg) path {
+	p := path{
+		first:   r.float64(),
+		last:    r.float64(),
+		firstTS: int64(r.uint64()),
+		lastTS:  int64(r.uint64()),
+		rise:    r.float64(),
+	}
+	if r.err != nil {
+		return path{}
+	}
+
+	if !p.known() {
+		if p != (path{}) {
+			r.fail(errors.New("bucket of unknown order claims to know part of it"))
+		}
+		return path{}
+	}
+
+	start, end := key*1000, key*1000+bucketWidth.Milliseconds()
+	within := func(v float64) bool { return v >= a.Min && v <= a.Max } // false for NaN
+	switch {
+	case !within(p.first), !within(p.last):
+		r.fail(errors.New("bucket starts or ends outside its own minimum and maximum"))
+	case p.firstTS < start, p.lastTS < p.firstTS, p.lastTS >= end:
+		r.fail(errors.New("bucket holds a time outside itself"))
+	case !isFinite(p.rise), p.rise < 0:
+		r.fail(fmt.Errorf("bucket claims an increase of %v", p.rise))
+	}
+	return p
 }
 
 func readHistBuckets(r *reader) map[int32]int64 {
