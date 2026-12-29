@@ -144,10 +144,10 @@ func loadRules(path string) ([]Rule, error) {
 	}
 
 	rules := make([]Rule, 0, len(wire))
-	for _, jr := range wire {
+	for i, jr := range wire {
 		r, err := jr.rule()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s, rule %d: %w", path, i+1, err)
 		}
 		rules = append(rules, r)
 	}

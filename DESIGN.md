@@ -3832,9 +3832,9 @@ socket's addresses. It is now a 408, as `/ingest` already answered (§26).
 > state as fact.
 
 **A missing threshold was a threshold of zero.** §38 refused a misspelled field
-but not an absent one, so a rule with no `value` loaded as `> 0` and fired on
-any positive reading. Missing and `null` are now errors that name the rule, and
-an explicit `0` is still fine. The check is in `jsonRule`, where the value is a
+but not an absent one, so a rule with no `value` was compared against 0: with
+`>`, it fired on any positive reading. Missing and `null` are now errors that
+give the rule's name and position, and an explicit `0` is still fine. The check is in `jsonRule`, where the value is a
 pointer. It cannot move to `Rule`: a reload keeps a rule's state only if the
 old and new rules are `==` (§44), and pointers to equal thresholds are not.
 

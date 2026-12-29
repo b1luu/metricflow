@@ -120,6 +120,17 @@ func TestARuleWithNoValueIsRefused(t *testing.T) {
 	}
 }
 
+// A rule missing its name as well has nothing to be called by, so the error
+// has to say where in the file it is.
+func TestANamelessRuleIsLocatedByPosition(t *testing.T) {
+	_, err := loadRules(writeRules(t, `[
+	  {"name":"fine","metric":"m","stat":"avg","op":">","value":1},
+	  {"metric":"m","stat":"avg","op":">"}]`))
+	if err == nil || !strings.Contains(err.Error(), "rule 2") {
+		t.Errorf("error = %v; it should say the second rule is at fault", err)
+	}
+}
+
 // Zero is a threshold people mean, and the built-in shedding rule uses it.
 func TestAnExplicitZeroValueIsAccepted(t *testing.T) {
 	for _, zero := range []string{"0", "0.0", "-0"} {
@@ -393,8 +404,9 @@ func TestAFailedReloadKeepsTheRunningRules(t *testing.T) {
 	before := a.Snapshot()
 
 	for _, why := range []string{
-		`[{"name":"r","metric":"m","stat":"median","op":">","value":1}]`,   // bad stat
-		`[{"name":"r","metric":"m","stat":"avg","op":">","windwo":"30s"}]`, // typo
+		`[{"name":"r","metric":"m","stat":"median","op":">","value":1}]`,             // bad stat
+		`[{"name":"r","metric":"m","stat":"avg","op":">","windwo":"30s"}]`,           // typo
+		`[{"name":"r","metric":"m","stat":"avg","op":">","value":1,"windwo":"30s"}]`, // only a typo
 		`{"not":"a list"}`,
 		`[{"name":"dup","metric":"a","stat":"avg","op":">","value":1},
 		  {"name":"dup","metric":"b","stat":"avg","op":">","value":1}]`,
