@@ -200,6 +200,24 @@ func evaluate(r Rule, a Agg, ok bool) (State, float64) {
 	return StateOK, v
 }
 
+// maxForSlack is the most a breach may fall short of For and still count as
+// having held it.
+const maxForSlack = time.Second
+
+// held reports whether a breach that has lasted d satisfies For.
+//
+// Checks come from a ticker, which lands a little either side of its
+// interval. Compared exactly, two checks 19.999s apart miss a For of 20s and
+// the rule waits a whole interval more - on most breaches, since jitter is
+// as likely to shorten the gap as to lengthen it.
+//
+// So a small shortfall is forgiven. Small is the point: rounding to the
+// nearest check would be simpler and could fire seconds early. The tenth
+// keeps a short For from being mostly slack.
+func (r Rule) held(d time.Duration) bool {
+	return d >= r.For || d > r.For-min(maxForSlack, r.For/10)
+}
+
 // applyFor folds the instantaneous verdict from evaluate into the durable
 // state machine, holding a fresh breach in StatePending until it has lasted
 // r.For. current and since are the rule's stored state.
@@ -224,7 +242,7 @@ func applyFor(r Rule, now time.Time, current State, since time.Time, want State)
 	case StatePending:
 		// since is when the breach began, because pending is only ever
 		// entered at that moment.
-		if now.Sub(since) >= r.For {
+		if r.held(now.Sub(since)) {
 			return StateFiring
 		}
 		return StatePending
