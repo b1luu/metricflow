@@ -210,6 +210,8 @@ are checked in so you can measure them yourself.
   Reading the documentation as a list of claims and testing each one found five that were false, all on ordinary paths and all behind a passing test suite.
 - [50. Six edges where time, size or order was assumed](#50-six-edges-where-time-size-or-order-was-assumed)  
   Clocks go backwards, bytes arrive in dribbles, and a reload can land in the middle of anything; each of these was assumed not to happen somewhere, and each now has a test that makes it happen.
+- [51. Four ways an alert could be wrong](#51-four-ways-an-alert-could-be-wrong)  
+  Rules fired on thresholds nobody wrote, late, on a restart, and on a single blip; each came from an assumption the earlier sections state as fact.
 ## Design choices
 
 ### 1. Store the conclusion, not the events
@@ -2872,7 +2874,8 @@ refuses to start on.
 **Nothing validates twice.** `jsonRule` converts and `newAlerter` validates, so
 a rule from a file meets precisely the checks a built-in one does — unknown
 stat, unknown op, window past retention, negative `For`, duplicate names. A
-second validator would be a second place to forget something.
+second validator would be a second place to forget something. The exception is
+a missing `value`, which only the wire form can see (§51).
 
 **A bad file is fatal; an empty one is not.** The distinction is §33's. A file
 that will not parse, or a rule that will not validate, is a configuration
@@ -3821,6 +3824,22 @@ socket's addresses. It is now a 408, as `/ingest` already answered (§26).
   matters more; a restart clears them.
 - *A rules file holding `null` still loads as no rules,* with the same warning
   as an empty list.
+
+### 51. Four ways an alert could be wrong
+
+> **In one line:** Rules fired on thresholds nobody wrote, late, on a restart,
+> and on a single blip; each came from an assumption the earlier sections
+> state as fact.
+
+**A missing threshold was a threshold of zero.** §38 refused a misspelled field
+but not an absent one, so a rule with no `value` loaded as `> 0` and fired on
+any positive reading. Missing and `null` are now errors that name the rule, and
+an explicit `0` is still fine. The check is in `jsonRule`, where the value is a
+pointer. It cannot move to `Rule`: a reload keeps a rule's state only if the
+old and new rules are `==` (§44), and pointers to equal thresholds are not.
+
+The cost is that a file relying on the old behaviour now stops startup. On a
+reload it is refused, and the running rules stay.
 
 ## Testing
 

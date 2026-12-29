@@ -120,7 +120,8 @@ the built-in set is used.
 `stat` is one of `avg`, `max`, `min`, `count`, `p50`, `p90`, `p99`, `increase`;
 `op` is `>`, `>=`, `<` or `<=`. Durations are written as durations (`30s`,
 `1m`), `window` defaults to the full retention window and `for` to firing at
-once.
+once. **`value` is required**: a rule without one is refused, since a threshold
+nobody wrote would otherwise be 0. Write `0` if that is what you mean.
 
 A file that will not parse, or a rule that will not validate, **stops
 startup** — an operator who mistyped a threshold should not find out from the
