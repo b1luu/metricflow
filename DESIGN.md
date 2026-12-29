@@ -2151,15 +2151,17 @@ because the set is fixed by `self.go` rather than by any client — it cannot
 grow without bound, which is the whole reason §27's cap exists.
 
 **Counters are cumulative, not per-interval deltas.** The store is windowed, so
-a cumulative counter reads back as `max - min` over the window: the increase
-across it. That is how Prometheus treats counters, and it survives a missed
-sample where a delta would lose one permanently.
+a cumulative counter reads back as how far it climbed across the window. That
+is how Prometheus treats counters, and it survives a missed sample where a
+delta would lose one permanently. This section first took the climb to be
+`max - min`, because a counter only rises. It does not: the process holding it
+restarts, and it begins again from zero. §51 corrects that.
 
 That choice left a gap in the alerting layer, which is the sort of consequence
 worth following rather than shrugging at. None of §18's stats can read a
 counter: `max` only ever rises, so a rule on it fires once and stays firing for
 the life of the process, and an alert that is always on is an alert nobody
-reads. **`StatIncrease`** is `max - min`, and closes it. It is meaningless on a
+reads. **`StatIncrease`** is that climb, and closes it. It is meaningless on a
 gauge — but so is `p99` on a counter, and which stat suits which metric was
 already the rule author's business.
 
@@ -2289,7 +2291,7 @@ over the cap now also log a warning, because they may still be in use and be
 refused until space frees up.
 
 **The shard key goes in the file** (§24), so names return to the shards they
-came from. The v3 header is magic, written-at, grid, the 16-byte key, then the
+came from. The header since v3 is magic, written-at, grid, the 16-byte key, then the
 metric count, all covered by the checksum.
 
 - *The key comes from the file that is loaded.* The whole file is decoded
@@ -2308,14 +2310,24 @@ refuses, and only the header differs. Refusing it would lose the whole window
 on every upgrade. Clients would then have to register their names again at 64
 per client every 10 seconds (§29), about 85 minutes for one client with 32,768
 names. A v2 file has no key, so the server keeps its own new one and the
-startup write saves it as v3. **Names move once on that upgrade, so a nearly
+startup write saves it in the current format. **Names move once on that upgrade, so a nearly
 full store can still drop some metrics**, with the warning above. In a
 prototype, restoring a completely full store under a different key dropped
 373 of 32,768. The v2 test file was written by the last code to use that
 format, not by this encoder.
 
+**A v3 file is read too**, key and all. What it lacks is the order values came
+in, so its buckets are loaded with their order unknown (§51), and v4 has a way
+to say that. Saving a guess instead would turn it into a fact on the next
+restart.
+
+**Rolling back past v4** loses the window in the same way as below, and the
+older `.prev` is replaced about ten seconds after the upgraded server starts:
+its startup write does not rotate, and its next one does. Copying `snap.bin`
+before upgrading is the way to keep the choice.
+
 **Rolling back to v2 code** loses the window unless `.prev` is still a recent
-v2 file, because v2 code refuses v3 files. Its first write replaces
+v2 file, because v2 code refuses later files. Its first write replaces
 `snap.bin`, and its second replaces `.prev`. After that the key is gone, and
 upgrading again counts as a new v2 upgrade. Upgrading before the second write
 leaves a v2 `snap.bin` beside an older v3 `.prev`. Reading v2 means the newer
@@ -2342,6 +2354,10 @@ including writing no files at all.
 | a full store (32 582 metrics) | 9.00 MB |
 | snapshot, 2 000 metrics | 1.14 ms |
 | decode, 2 000 metrics | 0.89 ms |
+
+Those figures are from v2, with little of the window filled. A metric in all
+seven buckets, reporting one steady value, takes 833 bytes in v4, of which 280
+are the paths §51 added. That is 27 MB for a full store.
 
 So a full store is roughly 18 ms of encoding every ten seconds — under 0.2% of
 one core — and 9 MB written. The allocation is the output buffer growing by
@@ -3866,6 +3882,48 @@ Three limits remain:
   enough to restart `for` on every other check, and may never fire.
 - `for` is measured between checks, not watched in between. A check that is
   dropped or badly delayed counts as part of the breach.
+
+**A counter can go down.** §31 read an increase as `max - min`, because "a
+counter only rises". The process holding it restarts, and it begins again from
+zero. A service going from 100,002 to 0 to 2 had an increase of 100,002, and
+every rule on `increase` could fire on a deploy.
+
+`Min` and `Max` cannot be repaired into an answer, because they forget which
+came first. So each bucket also keeps its *path*: its first and last values by
+event time, when they were, and how far it climbed between them. That is 40
+bytes a bucket, about 9 MB at the default cap. `increase` adds up the climbs,
+and the steps between one bucket and the next:
+
+| the next value is | read as | adds |
+| --- | --- | --- |
+| higher | a rise | the difference |
+| below half the last | a restart from zero | the new value, never under 0 |
+| lower, but not by half | two readings swapped | nothing |
+
+Prometheus counts *every* fall as a restart, but it scrapes, so its samples
+arrive in order. These are pushed, and two threads can stamp 1002 and 1001 the
+wrong way round. Calling that a restart would add 1001 to an increase of 2,
+which is the bug again by another route. In a bucket, a late event is used only
+if it extends the start or the end. One in the middle has lost its neighbours,
+and is ignored.
+
+A bucket from a v2 or v3 snapshot has no path. It is marked as unknown and read
+as climbing from its minimum to its maximum. It stays marked when saved again
+or when new events arrive, and is gone within about 80 seconds.
+
+**What this gets wrong**, all of it by choice:
+
+- *A restart that climbs back past half before the next sample* reads low.
+- *A small swap across a bucket boundary, or at a bucket's start,* reads high
+  by the size of the swap.
+- *A swap on a counter still in single figures* can fall below half, and reads
+  as a restart. The error is at most the value it fell to.
+- *Two hosts sharing a counter name* look like constant restarts, and read far
+  higher than either. They were wrong under `max - min` too. Each host needs
+  its own name.
+- *A gauge* has no increase. The number is not even the sum of its rises.
+- *`/stats` still reports `min` and `max`,* so a client subtracting them sees
+  the old answer.
 
 ## Testing
 

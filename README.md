@@ -219,8 +219,8 @@ METRICFLOW_SNAPSHOT=/var/lib/metricflow/snap.bin ./metricflow
 What gets persisted is the *aggregates*, not the events — which follows from
 the same choice §1 made. A write-ahead log at 5.8M events/sec would be
 megabytes a second of disk to rebuild numbers the server already has; the
-aggregates are the conclusion, and they are 289 bytes per metric (9 MB at full
-cardinality). Histograms go in the file too, so percentiles survive rather than
+aggregates are the conclusion, and a metric reporting one steady value costs
+about 830 bytes for the whole window (27 MB at full cardinality). Histograms go in the file too, so percentiles survive rather than
 being silently flattened to averages.
 
 A graceful shutdown loses nothing — it takes a snapshot as soon as it is told
@@ -290,8 +290,13 @@ count as recent in every query until the clock caught up.
 
 **Upgrading from a v2 snapshot** keeps its data. v2 has no key, so metrics
 move between shards once, and a nearly full store can drop some on that first
-start. **Rolling back** to a version that only reads v2 starts empty unless
-`snap.bin.prev` is still a recent v2 file. Other format changes cost a
+start. **Upgrading from v3** keeps everything. In both, `increase` rules treat
+the old buckets as `max - min` until they age out, within about 80 seconds.
+
+**Rolling back** to a version that does not read v4 starts empty unless
+`snap.bin.prev` is still a recent older file, and it is replaced about 10
+seconds after the upgraded server starts. To keep the option, copy `snap.bin`
+somewhere safe before upgrading. Other format changes cost a
 deployment one window, once. The version lives in the magic, so a format
 change cannot be mistaken for corruption.
 
@@ -326,9 +331,11 @@ all reach them with no special casing:
 curl -s "localhost:8080/stats?prefix=metricflow.&window=30s"
 ```
 
-Counters are cumulative, so the increase across the window is `max - min` —
-the same treatment Prometheus gives them, and what the `increase` alert stat
-reads. The server ships with two rules watching itself: sustained shedding,
+Counters are cumulative, so the increase across the window is `max - min` in
+`/stats`, as long as nothing restarted. The `increase` alert stat allows for
+that: a counter that falls below half its last value is read as starting again
+from zero, much as Prometheus does. Give each host its own counter name, or two
+hosts' totals will look like one counter restarting over and over. The server ships with two rules watching itself: sustained shedding,
 and cardinality passing 80% of its ceiling.
 
 Two things make this safe rather than decorative. **Clients cannot write the
