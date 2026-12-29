@@ -738,7 +738,9 @@ ok/nodata ──breach──> pending ──held for For──> firing
 
 - **Why it's needed:** a metric oscillating around the threshold would
   otherwise fire and resolve on every tick. `For` turns "is it bad right
-  now" into "has it been bad long enough to be worth saying".
+  now" into "has it been bad long enough to be worth saying". It first asked
+  how long the *window* had been bad, which one event can manage alone; §51
+  makes it ask for newer evidence.
 - **`pending` is pre-announcement.** Entering it logs nothing; leaving it
   logs only if it became `firing`. So a flap produces *no notification at
   all*, rather than a fire/resolve pair every ten seconds. The state is
@@ -2172,7 +2174,8 @@ metrics instead of as a special response field, made concrete:
 
 - `server-shedding` on the increase, `For: 30s`, so a brief burst — which
   shedding exists to absorb (§26) — does not page anyone, while sustained
-  shedding means the fleet has outgrown this server.
+  shedding means the fleet has outgrown this server. That was the intent, but
+  one refused request did fire it, about 35 seconds later, until §51.
 - `cardinality-pressure` on the gauge's max, firing at **80%** of the ceiling
   rather than at it. By the time the store is full, legitimate new metrics are
   already being refused; the point of an alert is to arrive before that. A test
@@ -3281,7 +3284,8 @@ A rule with `Window: 30s` evaluates over 30 to 39 seconds. For `avg`, `max`
 and the percentiles that is a slightly smoother signal and nothing more; for
 `increase` it can read marginally high, which biases toward firing early
 rather than late — the right direction for an alert, and bounded by one
-bucket.
+bucket. That bound is on the *value*. How long one event keeps a rule breaching
+is the whole window plus that bucket, which is what misled `For` (§51).
 
 **Two attempts at the test, and the first two both proved nothing.**
 
@@ -3934,6 +3938,74 @@ or when new events arrive, and is gone within about 80 seconds.
 - *A gauge* has no increase. The number is not even the sum of its rises.
 - *`/stats` still reports `min` and `max`,* so a client subtracting them sees
   the old answer.
+
+**One bad event satisfied `for`.** §18 has `For` ask whether the breach has
+held, and measured that by how long the window went on breaching. But an event
+stays in a 60s window for up to 70 seconds after it is over. One refused
+request made `increase > 0` true for that long, which is more than the 30s
+`server-shedding` asks for. Any `For` shorter than its window did nothing
+against a blip.
+
+A window cannot answer this about itself, so its buckets are judged one at a
+time. When a rule goes pending it marks the newest bucket that breaches alone.
+It fires once three things are true:
+
+1. `For` has passed.
+2. A bucket at least `For` newer than the mark also breaches alone. `For` is
+   rounded down to whole buckets, and is at least one.
+3. Everything newer than the mark, taken together, breaches.
+
+The second is what a blip can never provide. The third is for metrics where one
+ordinary outlier is enough to make a bucket breach, `p99` above all.
+
+*Judging one bucket.* An average, extreme or percentile is compared as it is. A
+`count` or `increase` grows with time, so a bucket is held to its share of the
+threshold, and the bucket still filling to the share for the time it has had.
+The rise from one bucket to the next belongs to the later one, which saw it.
+
+*Too little* needs more care, since a bucket that has just begun always holds
+too little. `count` and `increase` rules with `<` or `<=` use finished buckets
+only. For `count`, a finished bucket with no data is a zero, or a rule waiting
+for traffic to stop could never see it.
+
+**Why this cannot lose a real problem.** If a window breaches, some bucket in it
+does: an average cannot be above a line every part of it is below, and the same
+goes for the other stats. So while a problem lasts, newer breaching buckets keep
+arriving. The mark itself leaves the window in the end, and then "everything
+newer" is the whole window. A steady problem fires exactly when it used to. A
+noisy one waits for a check that catches it, at worst about a window longer. A
+test holds this to 20,000 random windows.
+
+**What was not done.** Shortening the windows of the built-in rules would have
+fixed those and left the trap for everyone who writes their own. Waiting for
+`For` plus a window is right about blips, and makes every real alert a minute
+later.
+
+**What this deliberately does not do.**
+
+- *A metric reporting less than about once a window cannot fire a rule with
+  `For`.* One sample shows that something happened, not that it lasted. Such a
+  rule used to fire on that one sample. It should use `for: 0`.
+- *`For` is only as fine as a bucket.* A burst across a boundary looks ten
+  seconds long, so `for: 10s` is weak.
+- *Noise can still confirm a blip,* on a `p99` with little traffic. For a
+  two-second blip under `p99 > 500` and `for: 20s`, out of 300 simulated runs:
+
+  | normal traffic | no blip | with a blip |
+  | --- | --- | --- |
+  | 50 a second, 1 in 250 slow | 0% fire | 0% fire |
+  | 50 a second, 1 in 150 slow | 0% | 9% |
+  | 5 a second, 1 in 1000 slow | 0% | 1% |
+  | 5 a second, 1 in 250 slow | 1% | 16% |
+
+  Before, every blip fired. At five requests a second a bucket holds fifty, and
+  the slowest of them *is* its p99. `p90` or a longer `for` suits such a metric.
+- *Two blips `For` apart in one window fire.* From here they are one problem
+  that keeps coming back.
+- *Resolving is unchanged.* A firing rule clears when its window does, up to 70
+  seconds after the problem ends.
+- *A change in the clock restarts the wait.* If the clock goes back, a mark from
+  before it is discarded, and so are buckets dated past what ingest accepts.
 
 ## Testing
 

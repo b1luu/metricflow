@@ -166,6 +166,22 @@ A rule may set `For`, requiring the breach to hold that long before it counts;
 until then it sits in `pending` and logs nothing, so a metric flapping across
 its threshold never raises an alert at all.
 
+`for` asks for a problem that lasts, not one that is still inside the window. A
+single bad event stays in a 60s window for over a minute, so a rule fires only
+once newer data is bad as well. That has consequences for choosing it:
+
+- **A metric that reports less than about once per window cannot fire a rule
+  with `for`.** Nothing newer ever arrives to confirm it. Leave `for` out.
+- It is accurate to about one 10-second bucket, so `10s` is weak protection.
+- A steady problem fires on time. A noisy or sparse one may take up to a window
+  longer.
+- On a metric with little traffic, a normal slow request can still confirm a
+  blip on `p99`. Prefer `p90` or a longer `for` there.
+- Two separate problems at least `for` apart in one window count as one that
+  keeps coming back, and fire.
+- `count` and `increase` rules using `<` or `<=` judge only finished buckets,
+  so they can fire one check later.
+
 Rules are checked every 10 seconds, so `for` takes effect on a check: `25s`
 waits for the one at 30. Use multiples of 10. Up to a second of shortfall is
 forgiven, because checks do not land exactly 10 seconds apart. So `20.5s` fires
