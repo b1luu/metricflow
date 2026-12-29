@@ -117,9 +117,9 @@ func snapshotPath() string { return os.Getenv("METRICFLOW_SNAPSHOT") }
 //
 // The reserved namespace is deliberately excluded (§31). Self-metrics
 // describe one process, and the process that loads this file is a different
-// one: carrying a predecessor's counters forward would make a counter appear
-// to fall the moment the new process starts its own from zero, which is the
-// one thing a counter must never do.
+// one: carrying a predecessor's counters forward would join two processes into
+// one counter that appears to fall when the new one starts from zero. §51 can
+// read that as a restart, but there is no reason to create it.
 func (s *Store) snapshot(now time.Time) []byte {
 	cutoff := windowStart(now, window)
 
@@ -465,8 +465,9 @@ func readBucket(r *reader) (int64, *Agg) {
 	return key, a
 }
 
-// readPath reads a bucket's path, refusing one that no run of events could
-// have left behind. Every other field here feeds a number someone reads; this
+// readPath reads a bucket's path, refusing one that contradicts the rest of
+// its bucket. It cannot refuse every impossible path: how far a counter could
+// have climbed depends on events nobody kept. Every other field here feeds a number someone reads; this
 // one feeds only alerts, so damage would show up as an increase that never
 // happened.
 func readPath(r *reader, key int64, a *Agg) path {
@@ -495,7 +496,7 @@ func readPath(r *reader, key int64, a *Agg) path {
 		r.fail(errors.New("bucket starts or ends outside its own minimum and maximum"))
 	case p.firstTS < start, p.lastTS < p.firstTS, p.lastTS >= end:
 		r.fail(errors.New("bucket holds a time outside itself"))
-	case !isFinite(p.rise), p.rise < 0:
+	case !isFinite(p.rise), p.rise < 0, a.Count == 1 && p.rise != 0:
 		r.fail(fmt.Errorf("bucket claims an increase of %v", p.rise))
 	}
 	return p

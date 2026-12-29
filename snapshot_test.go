@@ -1993,6 +1993,14 @@ func TestAnImpossiblePathIsRefused(t *testing.T) {
 		t.Fatalf("an unknown order was refused: %v", err)
 	}
 
+	// One event has nowhere to climb from.
+	one := newStore()
+	seedBucket(one, "c", key, &Agg{Count: 1, Sum: 5, Min: 5, Max: 5,
+		path: path{first: 5, last: 5, firstTS: ms, lastTS: ms, rise: 1e6}})
+	if _, _, err := decodeSnapshot(one.snapshot(time.Now())); err == nil {
+		t.Error("a single event that climbed: accepted")
+	}
+
 	nan, inf := math.NaN(), math.Inf(1)
 	for why, change := range map[string]func(*path){
 		"first is NaN":              func(p *path) { p.first = nan },
