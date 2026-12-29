@@ -6,6 +6,8 @@ package main
 // which came first. So each bucket also keeps the ends of the counter's path
 // through it, and how far it climbed on the way. See DESIGN.md §51.
 
+import "slices"
+
 // path is a counter's route through one bucket.
 //
 // The zero path means the order is unknown: the bucket came from a snapshot
@@ -25,11 +27,23 @@ func (p path) known() bool { return p.lastTS != 0 }
 
 // step is the rise from one value to the next, and the value to measure the
 // following step from.
+//
+// A counter only falls for two reasons. Its process restarted, and it began
+// again from zero, so all of the new value is rise. Or two readings arrived
+// with their times swapped, and nothing happened at all. The size of the fall
+// is the only evidence of which: a restart nearly always loses most of the
+// count, and swapped readings are close together. Below half is a restart.
+//
+// Anything smaller adds nothing and leaves the higher value as the base, or
+// the climb back to it would be counted twice.
 func step(from, to float64) (rise, base float64) {
-	if to >= from {
+	switch {
+	case to >= from:
 		return to - from, to
+	case to < from/2:
+		return max(to, 0), to
 	}
-	return 0, to
+	return 0, from
 }
 
 // observe extends the path with one more event.
@@ -62,4 +76,32 @@ func (a *Agg) ordered() path {
 		return a.path
 	}
 	return path{first: a.Min, last: a.Max, rise: a.Max - a.Min}
+}
+
+// pathOver joins the paths of every bucket at or after cutoff, in time order,
+// adding the rise between each bucket and the next. It must be called with
+// the shard locked.
+func pathOver(series map[int64]*Agg, cutoff int64) path {
+	var buf [numBuckets + 2]int64 // enough for the window and a skewed clock
+	keys := buf[:0]
+	for key := range series {
+		if key >= cutoff {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+
+	var whole path
+	for i, key := range keys {
+		p := series[key].ordered()
+		if i == 0 {
+			whole.first, whole.firstTS = p.first, key*1000
+		} else {
+			rise, _ := step(whole.last, p.first)
+			whole.rise += rise
+		}
+		whole.rise += p.rise
+		whole.last, whole.lastTS = p.last, key*1000
+	}
+	return whole
 }

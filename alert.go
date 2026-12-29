@@ -36,14 +36,14 @@ const (
 	StatP90 Stat = "p90"
 	StatP99 Stat = "p99"
 
-	// StatIncrease is max - min across the window, which is what a
-	// cumulative counter means (§31). The server's own telemetry is
+	// StatIncrease is how far a cumulative counter climbed across the
+	// window (§31), counting a restart as beginning again from zero (§51). The server's own telemetry is
 	// recorded that way, and without this stat none of it could be alerted
 	// on: max of a counter only ever rises, so a rule on it fires once and
 	// stays firing for the life of the process.
 	//
-	// It is meaningless on a gauge, where max and min are just the extremes
-	// of a fluctuating value - but so is p99 on a counter. Which stat suits
+	// It is meaningless on a gauge, whose falls are neither restarts nor
+	// mistakes - but so is p99 on a counter. Which stat suits
 	// which metric is the rule author's business, as it already was.
 	StatIncrease Stat = "increase"
 )
@@ -146,11 +146,11 @@ func (r Rule) statValue(a Agg) float64 {
 	case StatMax:
 		return a.Max
 	case StatIncrease:
-		// A counter only rises, so the span of values seen inside the
-		// window is the amount it rose by. A missed sample costs accuracy
-		// here but never correctness, which is why the counters are
-		// recorded cumulatively rather than as deltas (§31).
-		return a.Max - a.Min
+		// How far the counter climbed inside the window, measured along
+		// its path so that a restart is not a rise (§51). A missed sample
+		// costs accuracy here but never correctness, which is why the
+		// counters are recorded cumulatively rather than as deltas (§31).
+		return a.ordered().rise
 	case StatMin:
 		return a.Min
 	case StatCount:

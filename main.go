@@ -411,7 +411,11 @@ func (s *Store) aggFor(name string, cutoff int64) (Agg, bool) {
 	sh := s.shardFor(name)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	return mergeBuckets(sh.aggs[name], cutoff)
+
+	series := sh.aggs[name]
+	agg, ok := mergeBuckets(series, cutoff)
+	agg.path = pathOver(series, cutoff)
+	return agg, ok
 }
 
 // windowStart returns the bucket key marking the start of a window of

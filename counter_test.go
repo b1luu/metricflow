@@ -92,3 +92,101 @@ func TestKeepingThePathAllocatesNothing(t *testing.T) {
 		t.Errorf("recording an existing metric allocated %v times", n)
 	}
 }
+
+// increaseAt evaluates an increase rule the way the alerter does.
+func increaseAt(t *testing.T, s *Store, name string, ms int64, r Rule) (State, float64) {
+	t.Helper()
+	r.Stat = StatIncrease
+	now := counterT0.Add(time.Duration(ms) * time.Millisecond)
+	agg, ok := s.aggFor(name, windowStart(now, r.lookback()))
+	return evaluate(r, agg, ok)
+}
+
+// An increase is how far a counter climbed. A process that restarts begins
+// again from zero, so its counter falling is a restart, not a rise.
+func TestIncreaseSurvivesACounterReset(t *testing.T) {
+	cases := []struct {
+		name   string
+		events []at
+		want   float64
+	}{
+		{"no reset", []at{{0, 100}, {1000, 105}, {2000, 109}}, 9},
+		{"flat", []at{{0, 5000}, {1000, 5000}, {11000, 5000}}, 0},
+		{"one sample", []at{{0, 5000}}, 0},
+		{"one sample per bucket", []at{{0, 100}, {10000, 130}, {20000, 160}}, 60},
+
+		// A reset, wherever it falls.
+		{"inside a bucket", []at{{0, 100000}, {1000, 100001}, {2000, 100002},
+			{3000, 0}, {4000, 1}, {5000, 2}}, 4},
+		{"across a bucket boundary", []at{{8000, 5000}, {9000, 5010}, {10000, 0}, {11000, 7}}, 17},
+		{"one sample per bucket, with a reset", []at{{0, 100}, {10000, 130}, {20000, 4}, {30000, 9}}, 39},
+		{"across a gap", []at{{0, 5000}, {40000, 3}}, 3},
+		{"several", []at{{0, 500}, {1000, 0}, {2000, 40}, {3000, 1}, {12000, 6}, {21000, 2}}, 48},
+		{"first seen above zero", []at{{0, 9000}, {1000, 250}, {2000, 260}}, 260},
+		{"never less than zero", []at{{0, 10}, {1000, -50}, {2000, -50}}, 0},
+
+		// Either side of half. Exactly half is not below it.
+		{"just below half is a reset", []at{{0, 1000}, {1000, 499}}, 499},
+		{"half is not", []at{{0, 1000}, {1000, 500}}, 0},
+		{"just above half is not", []at{{0, 1000}, {1000, 501}}, 0},
+
+		// Out-of-order data is not a reset.
+		{"a small drop inside a bucket", []at{{0, 1000}, {1000, 1002}, {2000, 1001}, {3000, 1003}}, 3},
+		{"an older event extending the start", []at{{3000, 1002}, {4000, 1003}, {1000, 1000}}, 3},
+		{"a reset found by an older event", []at{{3000, 2}, {4000, 3}, {1000, 1000}}, 3},
+		{"a late event in the middle", []at{{0, 1000}, {4000, 1004}, {2000, 1002}}, 4},
+		{"a lower value in the same millisecond", []at{{0, 1000}, {1000, 1004}, {1000, 3}}, 4},
+		{"buckets arriving newest first", []at{{20000, 120}, {10000, 110}, {0, 100}}, 20},
+
+		// Known to read high, by the size of the drop: only a bucket's ends
+		// are kept, so the next one cannot tell where the counter had been.
+		{"a small drop across a boundary", []at{{8000, 1000}, {9000, 1002}, {10000, 1001}, {11000, 1003}}, 4},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newStore()
+			recordAll(t, s, "c", c.events)
+			if _, got := increaseAt(t, s, "c", 45000, Rule{Op: OpGT}); got != c.want {
+				t.Errorf("increase = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// The bug as an operator meets it, and the alert that must still arrive.
+func TestARestartDoesNotFireAnIncreaseRuleButARealRiseDoes(t *testing.T) {
+	r := Rule{Op: OpGT, Value: 100}
+
+	s := newStore()
+	recordAll(t, s, "c", []at{{0, 100000}, {1000, 100002}, {2000, 0}, {3000, 2}})
+	if st, v := increaseAt(t, s, "c", 5000, r); st != StateOK {
+		t.Errorf("a restart: %s at %v, want ok", st, v)
+	}
+
+	recordAll(t, s, "c", []at{{4000, 150}})
+	if st, v := increaseAt(t, s, "c", 5000, r); st != StateFiring || v != 152 {
+		t.Errorf("150 errors straight after a restart: %s at %v, want firing at 152", st, v)
+	}
+}
+
+// Only the window counts, including for the rise between buckets.
+func TestIncreaseStopsAtTheWindow(t *testing.T) {
+	s := newStore()
+	recordAll(t, s, "c", []at{{0, 0}, {10000, 1000}, {20000, 1005}, {30000, 1010}})
+	if _, got := increaseAt(t, s, "c", 35000, Rule{Op: OpGT, Window: 10 * time.Second}); got != 5 {
+		t.Errorf("increase over 10s = %v, want 5: the jump to 1000 was earlier", got)
+	}
+}
+
+// Buckets with no order are measured from their minimum to their maximum,
+// and their neighbours still see a reset between them.
+func TestIncreaseWithBucketsOfUnknownOrder(t *testing.T) {
+	key := counterT0.Unix()
+	s := newStore()
+	seedBucket(s, "c", key, &Agg{Count: 2, Sum: 5010, Min: 5000, Max: 5010})
+	seedBucket(s, "c", key+10, &Agg{Count: 2, Sum: 3, Min: 0, Max: 3})
+	recordAll(t, s, "c", []at{{20000, 8}, {21000, 9}})
+	if _, got := increaseAt(t, s, "c", 25000, Rule{Op: OpGT}); got != 10+0+3+5+1 {
+		t.Errorf("increase = %v, want 19", got)
+	}
+}
