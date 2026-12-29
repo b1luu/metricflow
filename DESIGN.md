@@ -3855,13 +3855,17 @@ less than a tenth of `For`. Both bounds are strict, so `for: 30s` does not fire
 at exactly 29s. Rounding to the nearest check would be simpler, but a check
 delayed by a few seconds would then round up to a duration that never passed.
 
-Two limits remain:
+Three limits remain:
 
-- A `for` just above a multiple of ten, such as 21s, may fire at 20s or at 30s
-  depending on jitter. Before, it always waited for 30s.
-- Buckets are ten seconds wide too, and jitter also decides which side of a
-  bucket boundary a check falls on. If checks land within a few milliseconds of
-  one, the newest bucket can be a check late in arriving, and so can the alert.
+- A `for` less than a second above a multiple of ten now fires on that
+  multiple: 20.5s fires at 20s, where it used to wait for 30s. At exactly 21s,
+  jitter decides.
+- Jitter also decides which side of a bucket boundary a check falls on. If
+  checks land almost exactly on one, the oldest bucket drops in and out of the
+  window. An average barely notices. A `count` near its threshold can swing
+  enough to restart `for` on every other check, and may never fire.
+- `for` is measured between checks, not watched in between. A check that is
+  dropped or badly delayed counts as part of the breach.
 
 ## Testing
 
