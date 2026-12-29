@@ -42,27 +42,37 @@ const maxRulesBytes = 1 << 20 // 1 MiB
 // itself is the same call cmd/loadgen makes about statsResponse: the wire
 // contract and the domain type drift for different reasons, and a change to
 // one should not silently be a change to the other.
+//
+// Value is a pointer so an absent one can be told from a zero one. That
+// distinction ends here: Rule keeps a plain float64, because a reload decides
+// whether a rule changed with ==, and pointers would never compare equal.
 type jsonRule struct {
-	Name   string  `json:"name"`
-	Metric string  `json:"metric"`
-	Stat   string  `json:"stat"`
-	Op     string  `json:"op"`
-	Value  float64 `json:"value"`
-	Window string  `json:"window"`
-	For    string  `json:"for"`
+	Name   string   `json:"name"`
+	Metric string   `json:"metric"`
+	Stat   string   `json:"stat"`
+	Op     string   `json:"op"`
+	Value  *float64 `json:"value"`
+	Window string   `json:"window"`
+	For    string   `json:"for"`
 }
 
-// rule converts one wire rule, leaving every other check to Rule.Validate -
+// rule converts one wire rule. It refuses a missing value itself, since only
+// the wire form can tell, and leaves every other check to Rule.Validate -
 // which already rejects an unknown stat, an unknown op, a window past
 // retention and a negative For, and is reached by newAlerter for rules from
 // a file exactly as it is for the built-in ones.
 func (jr jsonRule) rule() (Rule, error) {
+	if jr.Value == nil {
+		return Rule{}, fmt.Errorf("rule %q: value is required (use 0 for a threshold of zero)",
+			jr.Name)
+	}
+
 	r := Rule{
 		Name:   jr.Name,
 		Metric: jr.Metric,
 		Stat:   Stat(jr.Stat),
 		Op:     Op(jr.Op),
-		Value:  jr.Value,
+		Value:  *jr.Value,
 	}
 
 	var err error
