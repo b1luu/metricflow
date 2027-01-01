@@ -1990,6 +1990,12 @@ func TestAnImpossiblePathIsRefused(t *testing.T) {
 	if _, _, err := decodeSnapshot(encode(good)); err != nil {
 		t.Fatalf("setup: a possible path was refused: %v", err)
 	}
+	// The first and last milliseconds belong to the bucket.
+	edges := good
+	edges.firstTS = ms
+	if _, _, err := decodeSnapshot(encode(edges)); err != nil {
+		t.Fatalf("a path filling its bucket was refused: %v", err)
+	}
 	if _, _, err := decodeSnapshot(encode(path{})); err != nil {
 		t.Fatalf("an unknown order was refused: %v", err)
 	}

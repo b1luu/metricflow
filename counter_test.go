@@ -40,6 +40,7 @@ func TestABucketKeepsItsPathInEventOrder(t *testing.T) {
 		{"a late event in the middle is ignored", []at{{1, 10}, {9, 20}, {5, 15}}, 10, 20, 10, 1, 9},
 		{"a higher value in the same millisecond", []at{{1, 10}, {1, 12}}, 10, 12, 2, 1, 1},
 		{"a lower value in the same millisecond", []at{{1, 10}, {2, 14}, {2, 12}}, 10, 14, 4, 1, 2},
+		{"a lower value in the first millisecond", []at{{1, 10}, {2, 14}, {1, 8}}, 10, 14, 4, 1, 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
