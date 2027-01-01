@@ -36,14 +36,14 @@ const (
 	StatP90 Stat = "p90"
 	StatP99 Stat = "p99"
 
-	// StatIncrease is max - min across the window, which is what a
-	// cumulative counter means (§31). The server's own telemetry is
+	// StatIncrease is how far a cumulative counter climbed across the
+	// window (§31), counting a restart as beginning again from zero (§51). The server's own telemetry is
 	// recorded that way, and without this stat none of it could be alerted
 	// on: max of a counter only ever rises, so a rule on it fires once and
 	// stays firing for the life of the process.
 	//
-	// It is meaningless on a gauge, where max and min are just the extremes
-	// of a fluctuating value - but so is p99 on a counter. Which stat suits
+	// It is meaningless on a gauge, whose falls are neither restarts nor
+	// mistakes - but so is p99 on a counter. Which stat suits
 	// which metric is the rule author's business, as it already was.
 	StatIncrease Stat = "increase"
 )
@@ -146,11 +146,11 @@ func (r Rule) statValue(a Agg) float64 {
 	case StatMax:
 		return a.Max
 	case StatIncrease:
-		// A counter only rises, so the span of values seen inside the
-		// window is the amount it rose by. A missed sample costs accuracy
-		// here but never correctness, which is why the counters are
-		// recorded cumulatively rather than as deltas (§31).
-		return a.Max - a.Min
+		// How far the counter climbed inside the window, measured along
+		// its path so that a restart is not a rise (§51). A missed sample
+		// costs accuracy here but never correctness, which is why the
+		// counters are recorded cumulatively rather than as deltas (§31).
+		return a.ordered().rise
 	case StatMin:
 		return a.Min
 	case StatCount:
@@ -200,12 +200,33 @@ func evaluate(r Rule, a Agg, ok bool) (State, float64) {
 	return StateOK, v
 }
 
+// maxForSlack is the most a breach may fall short of For and still count as
+// having held it. Tickers measured under load were off by microseconds, so
+// this is generous, and still far too short to reach a different check.
+const maxForSlack = 100 * time.Millisecond
+
+// held reports whether a breach that has lasted d satisfies For.
+//
+// Checks come from a ticker, which lands a little either side of its
+// interval. Compared exactly, two checks 19.999s apart miss a For of 20s and
+// the rule waits a whole interval more - on most breaches, since jitter is
+// as likely to shorten the gap as to lengthen it.
+//
+// So a small shortfall is forgiven. Small is the point: rounding to the
+// nearest check would be simpler and could fire seconds early. The tenth
+// keeps a short For from being mostly slack.
+func (r Rule) held(d time.Duration) bool {
+	return d >= r.For || d > r.For-min(maxForSlack, r.For/10)
+}
+
 // applyFor folds the instantaneous verdict from evaluate into the durable
 // state machine, holding a fresh breach in StatePending until it has lasted
 // r.For. current and since are the rule's stored state.
 //
 // Pure, like evaluate: everything it needs is an argument, so the whole
 // ok -> pending -> firing walk is table-testable without a clock or a lock.
+// It knows only about time. Whether the breach went on, or merely stayed in
+// the window, is evidence.lasted's question (§51).
 //
 //	           breach                held for For
 //	ok/nodata ────────> pending ──────────────────> firing
@@ -224,7 +245,7 @@ func applyFor(r Rule, now time.Time, current State, since time.Time, want State)
 	case StatePending:
 		// since is when the breach began, because pending is only ever
 		// entered at that moment.
-		if now.Sub(since) >= r.For {
+		if r.held(now.Sub(since)) {
 			return StateFiring
 		}
 		return StatePending
@@ -246,6 +267,10 @@ type AlertState struct {
 	// rule is the definition this state is about. The name alone does not
 	// say: a reload can keep a name and change everything it means.
 	rule Rule
+
+	// mark is the newest bucket that breached when the rule went pending.
+	// Only meaningful while it is (§51).
+	mark int64
 }
 
 // Alerter evaluates a fixed set of rules against a Store on demand.
@@ -304,7 +329,7 @@ func (a *Alerter) evaluateAll(now time.Time) {
 	for _, r := range rules {
 		// Read the store outside a.mu - it has its own lock, and nesting
 		// the two would be a deadlock waiting to happen.
-		agg, ok := a.store.aggFor(r.Metric, windowStart(now, r.lookback()))
+		agg, ok, ev := a.store.ruleWindow(r, now)
 		want, value := evaluate(r, agg, ok)
 
 		a.mu.Lock()
@@ -320,6 +345,23 @@ func (a *Alerter) evaluateAll(now time.Time) {
 		}
 		from := st.State
 		state := applyFor(r, now, st.State, st.Since, want)
+		switch {
+		case state == StatePending && from != StatePending:
+			st.mark = ev.mark()
+		case from == StatePending && st.mark > latestBucket(now):
+			// The clock went back. Nothing recorded from now on could be
+			// newer than this mark, so hold again from here.
+			if state == StateFiring {
+				state = StatePending
+			}
+			if state == StatePending {
+				st.mark, st.Since = ev.mark(), now
+			}
+		case state == StateFiring && from == StatePending && !ev.lasted(st.mark):
+			// For has passed, but only because the window still holds what
+			// started it. Wait for newer evidence, or for it to leave.
+			state = StatePending
+		}
 		changed := from != state
 		if changed {
 			st.State = state

@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -610,6 +611,93 @@ func TestApplyFor(t *testing.T) {
 	}
 }
 
+// The ticker does not land exactly every interval, so a breach that has held
+// for two checks can read as 19.999s. That has to satisfy for: 20s, and it
+// must not turn into rounding: a rule that needs the next check still waits.
+func TestForToleratesTickerJitter(t *testing.T) {
+	cases := []struct {
+		hold, held time.Duration
+		want       State
+	}{
+		// Jitter, in either direction.
+		{20 * time.Second, 20*time.Second - time.Millisecond, StateFiring},
+		{20 * time.Second, 20*time.Second - time.Nanosecond, StateFiring},
+		{20 * time.Second, 20 * time.Second, StateFiring},
+		{20 * time.Second, 20*time.Second + time.Millisecond, StateFiring},
+		{5 * time.Minute, 5*time.Minute - time.Millisecond, StateFiring},
+
+		// Past what jitter explains. The edge itself is not enough.
+		{20 * time.Second, 18900 * time.Millisecond, StatePending},
+		{20 * time.Second, 19 * time.Second, StatePending},
+		{30 * time.Second, 29 * time.Second, StatePending},
+		{5 * time.Minute, 5*time.Minute - time.Second, StatePending},
+
+		{20 * time.Second, 19901 * time.Millisecond, StateFiring},
+		{20 * time.Second, 19900 * time.Millisecond, StatePending},
+
+		// Between two checks: wait for the later one, however close the
+		// earlier one came.
+		{20500 * time.Millisecond, 20*time.Second + time.Millisecond, StatePending},
+		{21 * time.Second, 20*time.Second + 5*time.Millisecond, StatePending},
+		{21 * time.Second, 30*time.Second - 5*time.Millisecond, StateFiring},
+		{25 * time.Second, 20 * time.Second, StatePending},
+		{25 * time.Second, 20*time.Second + time.Millisecond, StatePending},
+		{25 * time.Second, 30*time.Second - time.Millisecond, StateFiring},
+
+		// A short for keeps most of itself: a tenth, not a whole second.
+		{time.Second, 950 * time.Millisecond, StateFiring},
+		{time.Second, 900 * time.Millisecond, StatePending},
+		{time.Second, 500 * time.Millisecond, StatePending},
+		{time.Nanosecond, 0, StatePending},
+	}
+	base := time.Now()
+	for _, c := range cases {
+		got := applyFor(Rule{For: c.hold}, base.Add(c.held), StatePending, base, StateFiring)
+		if got != c.want {
+			t.Errorf("for %s, held %s: %s, want %s", c.hold, c.held, got, c.want)
+		}
+	}
+}
+
+// The same through the alerter: a metric breaching throughout, checked by a
+// ticker that wanders by a few milliseconds, fires on the check for asks for.
+func TestAJitteryTickerDoesNotDelayFiring(t *testing.T) {
+	// 3s into a bucket, so the jitter never moves a check across a boundary.
+	t0 := time.Unix(1_800_000_003, 0)
+
+	for _, jitter := range [][3]time.Duration{
+		{0, 0, 0},
+		{2 * time.Millisecond, 0, -2 * time.Millisecond},
+		{5 * time.Millisecond, -5 * time.Millisecond, time.Millisecond},
+	} {
+		s := newStore()
+		a, err := newAlerter(t0, s, []Rule{{Name: "hot", Metric: "m", Stat: StatAvg,
+			Op: OpGT, Value: 5, For: 20 * time.Second}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var got []State
+		_ = captureLog(t, func() {
+			for i, j := range jitter {
+				check := t0.Add(time.Duration(i)*evalInterval + j)
+				for back := 9; back >= 0; back-- {
+					at := check.Add(-time.Duration(back) * time.Second)
+					if err := s.record(at, Event{Name: "m", Value: 9, TS: at.UnixMilli()}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				a.evaluateAll(check)
+				got = append(got, a.Snapshot()[0].State)
+			}
+		})
+		want := []State{StatePending, StatePending, StateFiring}
+		if !slices.Equal(got, want) {
+			t.Errorf("jitter %v: %v, want %v", jitter, got, want)
+		}
+	}
+}
+
 func TestAnnounce(t *testing.T) {
 	cases := []struct {
 		from, to State
@@ -634,9 +722,16 @@ func TestAnnounce(t *testing.T) {
 
 // End to end through the alerter: a breach sits in pending, gets promoted
 // once For elapses, and only the promotion is announced.
+//
+// Each check gets a fresh sample. This used to record one and expect it to
+// fire 40s later, which is a blip rather than a breach that held (§51).
 func TestAlerterHoldsPendingUntilFor(t *testing.T) {
 	s := newStore()
-	seedBucket(s, "cpu.load", bucketAt(0), &Agg{Count: 1, Sum: 9, Min: 9, Max: 9})
+	breach := func(at time.Time) {
+		if err := s.record(at, Event{Name: "cpu.load", Value: 9, TS: at.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	t0 := time.Now()
 	a, err := newAlerter(t0, s, []Rule{
@@ -647,6 +742,7 @@ func TestAlerterHoldsPendingUntilFor(t *testing.T) {
 	}
 
 	// First breach: pending, and silent.
+	breach(t0.Add(time.Second))
 	quiet := captureLog(t, func() { a.evaluateAll(t0.Add(time.Second)) })
 	if st := a.Snapshot()[0]; st.State != StatePending {
 		t.Fatalf("State = %q, want %q", st.State, StatePending)
@@ -656,12 +752,14 @@ func TestAlerterHoldsPendingUntilFor(t *testing.T) {
 	}
 
 	// Still breaching but not long enough: no change, still silent.
+	breach(t0.Add(20 * time.Second))
 	a.evaluateAll(t0.Add(20 * time.Second))
 	if st := a.Snapshot()[0]; st.State != StatePending {
 		t.Errorf("State = %q, want it still %q", st.State, StatePending)
 	}
 
 	// Past For: promoted, and announced.
+	breach(t0.Add(40 * time.Second))
 	loud := captureLog(t, func() { a.evaluateAll(t0.Add(40 * time.Second)) })
 	if st := a.Snapshot()[0]; st.State != StateFiring {
 		t.Fatalf("State = %q, want %q", st.State, StateFiring)

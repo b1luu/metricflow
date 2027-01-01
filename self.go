@@ -51,9 +51,9 @@ const (
 // Counters are cumulative, not per-interval deltas.
 //
 // The store is windowed, so a counter recorded cumulatively is read back as
-// max - min over the window: the increase across it. That is the same
-// treatment Prometheus gives counters, and it survives a missed sample,
-// where deltas would lose one permanently. Gauges are recorded as they are.
+// how far it climbed across the window (§51). That is the same treatment
+// Prometheus gives counters, and it survives a missed sample, where deltas
+// would lose one permanently. Gauges are recorded as they are.
 const (
 	selfShed         = selfPrefix + "requests.shed"           // counter
 	selfThrottled    = selfPrefix + "requests.throttled"      // counter

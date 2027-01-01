@@ -99,6 +99,99 @@ func TestAMistypedFieldIsRefusedNotIgnored(t *testing.T) {
 	}
 }
 
+// A threshold left out used to load as 0, so "avg >" with no value fired on
+// any positive reading. Nothing downstream can catch it: 0 is a legal
+// threshold, and by then it looks like one somebody chose.
+func TestARuleWithNoValueIsRefused(t *testing.T) {
+	for why, body := range map[string]string{
+		"missing": `[{"name":"checkout-slow","metric":"m","stat":"avg","op":">"}]`,
+		"null":    `[{"name":"checkout-slow","metric":"m","stat":"avg","op":">","value":null}]`,
+		"second rule": `[{"name":"fine","metric":"m","stat":"avg","op":">","value":1},
+		   {"name":"checkout-slow","metric":"m","stat":"avg","op":">"}]`,
+	} {
+		_, err := loadRules(writeRules(t, body))
+		if err == nil {
+			t.Errorf("%s: a rule with no threshold loaded without complaint", why)
+			continue
+		}
+		if !strings.Contains(err.Error(), "checkout-slow") || !strings.Contains(err.Error(), "value") {
+			t.Errorf("%s: error = %q; it should name the rule and the missing value", why, err)
+		}
+	}
+}
+
+// A rule missing its name as well has nothing to be called by, so the error
+// has to say where in the file it is.
+func TestANamelessRuleIsLocatedByPosition(t *testing.T) {
+	_, err := loadRules(writeRules(t, `[
+	  {"name":"fine","metric":"m","stat":"avg","op":">","value":1},
+	  {"metric":"m","stat":"avg","op":">"}]`))
+	if err == nil || !strings.Contains(err.Error(), "rule 2") {
+		t.Errorf("error = %v; it should say the second rule is at fault", err)
+	}
+}
+
+// Zero is a threshold people mean, and the built-in shedding rule uses it.
+func TestAnExplicitZeroValueIsAccepted(t *testing.T) {
+	for _, zero := range []string{"0", "0.0", "-0"} {
+		rules, err := loadRules(writeRules(t,
+			`[{"name":"r","metric":"m","stat":"max","op":">","value":`+zero+`}]`))
+		if err != nil {
+			t.Errorf("value %s was refused: %v", zero, err)
+			continue
+		}
+		if rules[0].Value != 0 {
+			t.Errorf("value %s loaded as %v", zero, rules[0].Value)
+		}
+	}
+}
+
+// A reload that drops the value must not disarm or rearm anything: the rules
+// already running keep running, with the state they had.
+func TestAReloadWithNoValueKeepsTheRunningRules(t *testing.T) {
+	now := time.Now()
+	s := newStore()
+	recordNow(s, "m", 10)
+	path := writeRules(t, `[{"name":"r","metric":"m","stat":"max","op":">","value":5}]`)
+	rules, err := loadRules(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := newAlerter(now, s, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = captureLog(t, func() { a.evaluateAll(now) })
+
+	bad := writeRules(t, `[{"name":"r","metric":"m","stat":"max","op":">"}]`)
+	if _, err := reloadRules(a, bad, now); err == nil {
+		t.Error("a reload with no value was accepted")
+	}
+	if a.rules[0].Value != 5 {
+		t.Errorf("threshold = %v after a refused reload, want the running 5", a.rules[0].Value)
+	}
+	if st := a.Snapshot()[0]; st.State != StateFiring {
+		t.Errorf("state = %s after a refused reload, want it still firing", st.State)
+	}
+}
+
+// Reload keeps a rule's state only if the rule is unchanged, which it
+// decides with ==. Loading the same file twice has to give equal rules.
+func TestLoadingTheSameFileTwiceGivesEqualRules(t *testing.T) {
+	path := writeRules(t, `[{"name":"r","metric":"m","stat":"max","op":">","value":5}]`)
+	first, err := loadRules(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := loadRules(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0] != second[0] {
+		t.Errorf("%+v != %+v; a reload would reset every rule", first[0], second[0])
+	}
+}
+
 // Rules from a file reach the same validation as rules from code - that is
 // the reason jsonRule converts rather than validating anything itself.
 func TestRulesFromAFileAreValidatedLikeAnyOther(t *testing.T) {
@@ -311,8 +404,9 @@ func TestAFailedReloadKeepsTheRunningRules(t *testing.T) {
 	before := a.Snapshot()
 
 	for _, why := range []string{
-		`[{"name":"r","metric":"m","stat":"median","op":">","value":1}]`,   // bad stat
-		`[{"name":"r","metric":"m","stat":"avg","op":">","windwo":"30s"}]`, // typo
+		`[{"name":"r","metric":"m","stat":"median","op":">","value":1}]`,             // bad stat
+		`[{"name":"r","metric":"m","stat":"avg","op":">","windwo":"30s"}]`,           // typo
+		`[{"name":"r","metric":"m","stat":"avg","op":">","value":1,"windwo":"30s"}]`, // only a typo
 		`{"not":"a list"}`,
 		`[{"name":"dup","metric":"a","stat":"avg","op":">","value":1},
 		  {"name":"dup","metric":"b","stat":"avg","op":">","value":1}]`,

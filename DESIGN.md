@@ -210,6 +210,8 @@ are checked in so you can measure them yourself.
   Reading the documentation as a list of claims and testing each one found five that were false, all on ordinary paths and all behind a passing test suite.
 - [50. Six edges where time, size or order was assumed](#50-six-edges-where-time-size-or-order-was-assumed)  
   Clocks go backwards, bytes arrive in dribbles, and a reload can land in the middle of anything; each of these was assumed not to happen somewhere, and each now has a test that makes it happen.
+- [51. Four ways an alert could be wrong](#51-four-ways-an-alert-could-be-wrong)  
+  Rules fired on thresholds nobody wrote, late, on a restart, and on a single blip; each came from an assumption the earlier sections state as fact.
 ## Design choices
 
 ### 1. Store the conclusion, not the events
@@ -736,7 +738,9 @@ ok/nodata ──breach──> pending ──held for For──> firing
 
 - **Why it's needed:** a metric oscillating around the threshold would
   otherwise fire and resolve on every tick. `For` turns "is it bad right
-  now" into "has it been bad long enough to be worth saying".
+  now" into "has it been bad long enough to be worth saying". It first asked
+  how long the *window* had been bad, which one event can manage alone; §51
+  makes it ask for newer evidence.
 - **`pending` is pre-announcement.** Entering it logs nothing; leaving it
   logs only if it became `firing`. So a flap produces *no notification at
   all*, rather than a fire/resolve pair every ten seconds. The state is
@@ -763,6 +767,9 @@ ok/nodata ──breach──> pending ──held for For──> firing
 - **`For` has no upper bound** (unlike `Window`, §11): it counts how long a
   breach persisted across evaluations, which is unrelated to how much data
   is retained. A five-minute `For` over a sixty-second window is coherent.
+- **`For` is met on a check, with 100ms of grace.** It is compared at each
+  evaluation, not timed on its own, and the comparison forgives a small
+  shortfall because the ticker is not exact (§51).
 
 ### 19. The load harness is `go test -bench`, not a separate load generator
 
@@ -2146,15 +2153,17 @@ because the set is fixed by `self.go` rather than by any client — it cannot
 grow without bound, which is the whole reason §27's cap exists.
 
 **Counters are cumulative, not per-interval deltas.** The store is windowed, so
-a cumulative counter reads back as `max - min` over the window: the increase
-across it. That is how Prometheus treats counters, and it survives a missed
-sample where a delta would lose one permanently.
+a cumulative counter reads back as how far it climbed across the window. That
+is how Prometheus treats counters, and it survives a missed sample where a
+delta would lose one permanently. This section first took the climb to be
+`max - min`, because a counter only rises. It does not: the process holding it
+restarts, and it begins again from zero. §51 corrects that.
 
 That choice left a gap in the alerting layer, which is the sort of consequence
 worth following rather than shrugging at. None of §18's stats can read a
 counter: `max` only ever rises, so a rule on it fires once and stays firing for
 the life of the process, and an alert that is always on is an alert nobody
-reads. **`StatIncrease`** is `max - min`, and closes it. It is meaningless on a
+reads. **`StatIncrease`** is that climb, and closes it. It is meaningless on a
 gauge — but so is `p99` on a counter, and which stat suits which metric was
 already the rule author's business.
 
@@ -2165,7 +2174,8 @@ metrics instead of as a special response field, made concrete:
 
 - `server-shedding` on the increase, `For: 30s`, so a brief burst — which
   shedding exists to absorb (§26) — does not page anyone, while sustained
-  shedding means the fleet has outgrown this server.
+  shedding means the fleet has outgrown this server. That was the intent, but
+  one refused request did fire it, about 35 seconds later, until §51.
 - `cardinality-pressure` on the gauge's max, firing at **80%** of the ceiling
   rather than at it. By the time the store is full, legitimate new metrics are
   already being refused; the point of an alert is to arrive before that. A test
@@ -2284,7 +2294,7 @@ over the cap now also log a warning, because they may still be in use and be
 refused until space frees up.
 
 **The shard key goes in the file** (§24), so names return to the shards they
-came from. The v3 header is magic, written-at, grid, the 16-byte key, then the
+came from. The header since v3 is magic, written-at, grid, the 16-byte key, then the
 metric count, all covered by the checksum.
 
 - *The key comes from the file that is loaded.* The whole file is decoded
@@ -2303,14 +2313,24 @@ refuses, and only the header differs. Refusing it would lose the whole window
 on every upgrade. Clients would then have to register their names again at 64
 per client every 10 seconds (§29), about 85 minutes for one client with 32,768
 names. A v2 file has no key, so the server keeps its own new one and the
-startup write saves it as v3. **Names move once on that upgrade, so a nearly
+startup write saves it in the current format. **Names move once on that upgrade, so a nearly
 full store can still drop some metrics**, with the warning above. In a
 prototype, restoring a completely full store under a different key dropped
 373 of 32,768. The v2 test file was written by the last code to use that
 format, not by this encoder.
 
+**A v3 file is read too**, key and all. What it lacks is the order values came
+in, so its buckets are loaded with their order unknown (§51), and v4 has a way
+to say that. Saving a guess instead would turn it into a fact on the next
+restart.
+
+**Rolling back past v4** loses the window in the same way as below, and the
+older `.prev` is replaced about ten seconds after the upgraded server starts:
+its startup write does not rotate, and its next one does. Copying `snap.bin`
+before upgrading is the way to keep the choice.
+
 **Rolling back to v2 code** loses the window unless `.prev` is still a recent
-v2 file, because v2 code refuses v3 files. Its first write replaces
+v2 file, because v2 code refuses later files. Its first write replaces
 `snap.bin`, and its second replaces `.prev`. After that the key is gone, and
 upgrading again counts as a new v2 upgrade. Upgrading before the second write
 leaves a v2 `snap.bin` beside an older v3 `.prev`. Reading v2 means the newer
@@ -2337,6 +2357,10 @@ including writing no files at all.
 | a full store (32 582 metrics) | 9.00 MB |
 | snapshot, 2 000 metrics | 1.14 ms |
 | decode, 2 000 metrics | 0.89 ms |
+
+Those figures are from v2, with little of the window filled. A metric in all
+seven buckets, reporting one steady value, takes 833 bytes in v4, of which 280
+are the paths §51 added. That is 27 MB for a full store.
 
 So a full store is roughly 18 ms of encoding every ten seconds — under 0.2% of
 one core — and 9 MB written. The allocation is the output buffer growing by
@@ -2872,7 +2896,8 @@ refuses to start on.
 **Nothing validates twice.** `jsonRule` converts and `newAlerter` validates, so
 a rule from a file meets precisely the checks a built-in one does — unknown
 stat, unknown op, window past retention, negative `For`, duplicate names. A
-second validator would be a second place to forget something.
+second validator would be a second place to forget something. The exception is
+a missing `value`, which only the wire form can see (§51).
 
 **A bad file is fatal; an empty one is not.** The distinction is §33's. A file
 that will not parse, or a rule that will not validate, is a configuration
@@ -3259,7 +3284,8 @@ A rule with `Window: 30s` evaluates over 30 to 39 seconds. For `avg`, `max`
 and the percentiles that is a slightly smoother signal and nothing more; for
 `increase` it can read marginally high, which biases toward firing early
 rather than late — the right direction for an alert, and bounded by one
-bucket.
+bucket. That bound is on the *value*. How long one event keeps a rule breaching
+is the whole window plus that bucket, which is what misled `For` (§51).
 
 **Two attempts at the test, and the first two both proved nothing.**
 
@@ -3821,6 +3847,181 @@ socket's addresses. It is now a 408, as `/ingest` already answered (§26).
   matters more; a restart clears them.
 - *A rules file holding `null` still loads as no rules,* with the same warning
   as an empty list.
+
+### 51. Four ways an alert could be wrong
+
+> **In one line:** Rules fired on thresholds nobody wrote, late, on a restart,
+> and on a single blip; each came from an assumption the earlier sections
+> state as fact.
+
+**A missing threshold was a threshold of zero.** §38 refused a misspelled field
+but not an absent one, so a rule with no `value` was compared against 0: with
+`>`, it fired on any positive reading. Missing and `null` are now errors that
+give the rule's name and position, and an explicit `0` is still fine. The check is in `jsonRule`, where the value is a
+pointer. It cannot move to `Rule`: a reload keeps a rule's state only if the
+old and new rules are `==` (§44), and pointers to equal thresholds are not.
+
+The cost is that a file relying on the old behaviour now stops startup. On a
+reload it is refused, and the running rules stay.
+
+**`for` often waited one check too many.** §18 compares how long a breach has
+lasted with `For` at each evaluation, which assumes evaluations land exactly
+ten seconds apart. They land a little either side. Two checks 19.999s apart
+did not satisfy `for: 20s`, so the rule waited for a third: in a hundred
+simulated alerters, seventy fired a check late.
+
+A breach now counts as held if it falls short by less than 100ms, and by less
+than a tenth of `For`. That is far more than the jitter, which measured in
+microseconds even under load, and far less than the gap between checks. It was
+first a second, which was enough to fire `for: 20.5s` at 20s. Rounding to the nearest check would be simpler, but a check
+delayed by a few seconds would then round up to a duration that never passed.
+
+Three limits remain:
+
+- A `for` less than 100ms above a multiple of ten fires on that multiple.
+- Jitter also decides which side of a bucket boundary a check falls on. If
+  checks land almost exactly on one, the oldest bucket drops in and out of the
+  window. An average barely notices. A `count` near its threshold can swing
+  enough to restart `for` on every other check, and may never fire.
+- `for` is measured between checks, not watched in between. A check that is
+  dropped or badly delayed counts as part of the breach.
+
+**A counter can go down.** §31 read an increase as `max - min`, because "a
+counter only rises". The process holding it restarts, and it begins again from
+zero. A service going from 100,002 to 0 to 2 had an increase of 100,002, and
+every rule on `increase` could fire on a deploy.
+
+`Min` and `Max` cannot be repaired into an answer, because they forget which
+came first. So each bucket also keeps its *path*: its first and last values by
+event time, when they were, and how far it climbed between them. That is 40
+bytes a bucket, about 9 MB at the default cap. `increase` adds up the climbs,
+and the steps between one bucket and the next:
+
+| the next value is | read as | adds |
+| --- | --- | --- |
+| higher | a rise | the difference |
+| below half the last | a restart from zero | the new value, never under 0 |
+| lower, but not by half | two readings swapped | nothing |
+
+Prometheus counts *every* fall as a restart, but it scrapes, so its samples
+arrive in order. These are pushed, and two threads can stamp 1002 and 1001 the
+wrong way round. Calling that a restart would add 1001 to an increase of 2,
+which is the bug again by another route. In a bucket, a late event is used only
+if it extends the start or the end. One in the middle has lost its neighbours,
+and is ignored.
+
+A bucket from a v2 or v3 snapshot has no path. It is marked as unknown and read
+as climbing from its minimum to its maximum. It stays marked when saved again
+or when new events arrive, and is gone within about 80 seconds.
+
+**What this gets wrong**, all of it by choice:
+
+- *A restart that climbs back past half before the next sample* reads low.
+- *A small swap across a bucket boundary, or at a bucket's start,* reads high
+  by the size of the swap.
+- *A swap that falls below half* reads as a restart, and high by the value it
+  fell from. That takes a counter which doubled between the two readings: one
+  that is still small, or a busy one just after a restart. 0, 8, 3, 9 reads as
+  17 rather than 9.
+- *Two processes sharing a counter name* look like constant restarts, and each
+  switch back to the larger one adds its whole total. Two hosts do this all the
+  time, and **a rolling deploy does it briefly** if the old process reports
+  again after the new one has started. 100002, 0, 100003 reads as 100,003. That
+  was wrong under `max - min` too, but it now repeats with every switch. Each
+  process needs its own name, or the old one must stop reporting first.
+- *Late events around a restart* can hide a rise. If 5000 arrives after the
+  zero that followed it, it is in the middle and ignored, and the climb to it
+  is lost. Without a restart in the same bucket, nothing is lost.
+- *Two values in one millisecond* are taken in the order they arrive if the
+  second is higher. Clients that stamp whole seconds meet this around a restart.
+- *A gauge* has no increase. The number is not even the sum of its rises.
+- *`/stats` still reports `min` and `max`,* so a client subtracting them sees
+  the old answer.
+
+**One bad event satisfied `for`.** §18 has `For` ask whether the breach has
+held, and measured that by how long the window went on breaching. But an event
+stays in a 60s window for up to 70 seconds after it is over. One refused
+request made `increase > 0` true for that long, which is more than the 30s
+`server-shedding` asks for. Any `For` shorter than its window did nothing
+against a blip.
+
+A window cannot answer this about itself, so its buckets are judged one at a
+time. When a rule goes pending it marks the newest bucket that breaches alone.
+It fires once three things are true:
+
+1. `For` has passed.
+2. A bucket at least `For` newer than the mark also breaches alone. `For` is
+   rounded down to whole buckets, and is at least one.
+3. Everything newer than the mark, taken together, breaches.
+
+The second is what a blip can never provide. The third is for metrics where one
+ordinary outlier is enough to make a bucket breach, `p99` above all.
+
+*Judging one bucket.* An average, extreme or percentile is compared as it is. A
+`count` or `increase` grows with time, so a bucket is held to its share of the
+threshold, and the bucket still filling to the share for the time it has had.
+The rise from one bucket to the next belongs to the later one, which saw it.
+
+*Too little* needs more care, since a bucket that has just begun always holds
+too little. `count` and `increase` rules with `<` or `<=` use finished buckets
+only, and always at least the last one, since a window under ten seconds may not
+reach it. For `count`, a finished bucket with no data is a zero, or a rule waiting
+for traffic to stop could never see it.
+
+**Why this cannot lose a real problem.** If a window breaches, some bucket in it
+does: an average cannot be above a line every part of it is below, and the same
+goes for the other stats. So while a problem lasts, newer breaching buckets keep
+arriving. The mark itself leaves the window in the end, and then "everything
+newer" is the whole window. A problem reporting steadily through every bucket
+fires when it used to. A noisy, sparse or batched one waits for a check that
+catches it, at worst about a window longer. Tests hold this to 20,000 random
+windows, and to 1,500 random rules run over whole histories. The first version
+only had the former, never varied the window's length, and could leave a rule on
+too little with a window under ten seconds pending for ever.
+
+The exception is a rule on too little whose window is that short. The bucket
+still filling can look too low beside a healthy finished one, and then the rule
+rightly stays pending.
+
+**What was not done.** Shortening the windows of the built-in rules would have
+fixed those and left the trap for everyone who writes their own. Waiting for
+`For` plus a window is right about blips, and makes every real alert a minute
+later.
+
+**What this deliberately does not do.**
+
+- *A metric reporting less than about once a window cannot fire a rule with
+  `For`.* One sample shows that something happened, not that it lasted. Such a
+  rule used to fire on that one sample. It should use `for: 0`.
+- *`For` is only as fine as a bucket.* A burst across a boundary looks ten
+  seconds long, so `for: 10s` is weak.
+- *Noise can still confirm a blip,* on a `p99` with little traffic. For a
+  two-second blip under `p99 > 500` and `for: 20s`, out of 300 simulated runs:
+
+  | normal traffic | no blip | with a blip |
+  | --- | --- | --- |
+  | 50 a second, 1 in 250 slow | 0% fire | 0% fire |
+  | 50 a second, 1 in 150 slow | 0% | 9% |
+  | 5 a second, 1 in 1000 slow | 0% | 1% |
+  | 5 a second, 1 in 250 slow | 1% | 16% |
+
+  Before, every blip fired. At five requests a second a bucket holds fifty, and
+  the slowest of them *is* its p99. `p90` or a longer `for` suits such a metric.
+
+  A `count` or `increase` with a low threshold has the same trouble when events
+  are rare. Under `count > 10`, twenty events and then one more 35 seconds later
+  can fire, because the one lands in a bucket too young to be held to much.
+- *Checks that land on a bucket boundary* can fire a check late, for any stat.
+  Within 2ms of one, about a quarter did in simulation. Elsewhere, none did.
+- *Judging buckets costs something.* 9,800 `p99` rules with `for` take 1.75s a
+  pass rather than 1.1s, every ten seconds, from copying each bucket's histogram
+  under the lock.
+- *Two blips `For` apart in one window fire.* From here they are one problem
+  that keeps coming back.
+- *Resolving is unchanged.* A firing rule clears when its window does, up to 70
+  seconds after the problem ends.
+- *A change in the clock restarts the wait.* If the clock goes back, a mark from
+  before it is discarded, and so are buckets dated past what ingest accepts.
 
 ## Testing
 

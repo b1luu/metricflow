@@ -120,7 +120,8 @@ the built-in set is used.
 `stat` is one of `avg`, `max`, `min`, `count`, `p50`, `p90`, `p99`, `increase`;
 `op` is `>`, `>=`, `<` or `<=`. Durations are written as durations (`30s`,
 `1m`), `window` defaults to the full retention window and `for` to firing at
-once.
+once. **`value` is required**: a rule without one is refused, since a threshold
+nobody wrote would otherwise be 0. Write `0` if that is what you mean.
 
 A file that will not parse, or a rule that will not validate, **stops
 startup** — an operator who mistyped a threshold should not find out from the
@@ -164,6 +165,27 @@ See [DESIGN.md](DESIGN.md) §38 and §44.
 A rule may set `For`, requiring the breach to hold that long before it counts;
 until then it sits in `pending` and logs nothing, so a metric flapping across
 its threshold never raises an alert at all.
+
+`for` asks for a problem that lasts, not one that is still inside the window. A
+single bad event stays in a 60s window for over a minute, so a rule fires only
+once newer data is bad as well. That has consequences for choosing it:
+
+- **A metric that reports less than about once per window cannot fire a rule
+  with `for`.** Nothing newer ever arrives to confirm it. Leave `for` out.
+- It is accurate to about one 10-second bucket, so `10s` is weak protection.
+- A steady problem fires on time. A noisy or sparse one may take up to a window
+  longer.
+- On a metric with little traffic, a normal slow request can still confirm a
+  blip on `p99`, and so can a stray event on a `count` or `increase` with a low
+  threshold. Prefer `p90`, a higher threshold or a longer `for` there.
+- Two separate problems at least `for` apart in one window count as one that
+  keeps coming back, and fire.
+- `count` and `increase` rules using `<` or `<=` judge only finished buckets,
+  so they can fire one check later.
+
+Rules are checked every 10 seconds, so `for` takes effect on a check: `25s`
+waits for the one at 30. Use multiples of 10. A shortfall under 100ms is
+forgiven, because checks do not land exactly 10 seconds apart.
 
 Rules compare `avg`, `max`, `min`, `count`, or a percentile (`p50`/`p90`/`p99`).
 For latency, a percentile is usually the right choice: a `max` rule fires on a
@@ -213,8 +235,8 @@ METRICFLOW_SNAPSHOT=/var/lib/metricflow/snap.bin ./metricflow
 What gets persisted is the *aggregates*, not the events — which follows from
 the same choice §1 made. A write-ahead log at 5.8M events/sec would be
 megabytes a second of disk to rebuild numbers the server already has; the
-aggregates are the conclusion, and they are 289 bytes per metric (9 MB at full
-cardinality). Histograms go in the file too, so percentiles survive rather than
+aggregates are the conclusion, and a metric reporting one steady value costs
+about 830 bytes for the whole window (27 MB at full cardinality). Histograms go in the file too, so percentiles survive rather than
 being silently flattened to averages.
 
 A graceful shutdown loses nothing — it takes a snapshot as soon as it is told
@@ -284,8 +306,13 @@ count as recent in every query until the clock caught up.
 
 **Upgrading from a v2 snapshot** keeps its data. v2 has no key, so metrics
 move between shards once, and a nearly full store can drop some on that first
-start. **Rolling back** to a version that only reads v2 starts empty unless
-`snap.bin.prev` is still a recent v2 file. Other format changes cost a
+start. **Upgrading from v3** keeps everything. In both, `increase` rules treat
+the old buckets as `max - min` until they age out, within about 80 seconds.
+
+**Rolling back** to a version that does not read v4 starts empty unless
+`snap.bin.prev` is still a recent older file, and it is replaced about 10
+seconds after the upgraded server starts. To keep the option, copy `snap.bin`
+somewhere safe before upgrading. Other format changes cost a
 deployment one window, once. The version lives in the magic, so a format
 change cannot be mistaken for corruption.
 
@@ -320,9 +347,11 @@ all reach them with no special casing:
 curl -s "localhost:8080/stats?prefix=metricflow.&window=30s"
 ```
 
-Counters are cumulative, so the increase across the window is `max - min` —
-the same treatment Prometheus gives them, and what the `increase` alert stat
-reads. The server ships with two rules watching itself: sustained shedding,
+Counters are cumulative, so the increase across the window is `max - min` in
+`/stats`, as long as nothing restarted. The `increase` alert stat allows for
+that: a counter that falls below half its last value is read as starting again
+from zero, much as Prometheus does. Give each host its own counter name, or two
+hosts' totals will look like one counter restarting over and over. The server ships with two rules watching itself: sustained shedding,
 and cardinality passing 80% of its ceiling.
 
 Two things make this safe rather than decorative. **Clients cannot write the

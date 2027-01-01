@@ -48,6 +48,10 @@ type Agg struct {
 	// by value in places (mergeBuckets returns one), and a copy must never
 	// be handed a histogram some other Agg is still writing into.
 	h *hist
+
+	// path is what Min and Max forget: the order values came in, which is
+	// what tells a counter's rise from its reset (§51).
+	path path
 }
 
 // shardState is one independently-locked slice of the store. Bundling the
@@ -257,8 +261,10 @@ func (s *Store) recordForName(now time.Time, c *client, name []byte, ev Event) e
 
 	a := series[bucket]
 	if a == nil {
-		a = &Agg{Min: ev.Value, Max: ev.Value, h: &hist{}}
+		a = &Agg{Min: ev.Value, Max: ev.Value, h: &hist{}, path: startPath(ev.Value, ev.TS)}
 		series[bucket] = a
+	} else {
+		a.path.observe(ev.Value, ev.TS)
 	}
 	if a.h == nil {
 		// An Agg built elsewhere (a test seeding a bucket) may have no
