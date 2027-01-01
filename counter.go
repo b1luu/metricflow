@@ -37,10 +37,10 @@ func (p path) known() bool { return p.lastTS != 0 }
 // Anything smaller adds nothing and leaves the higher value as the base, or
 // the climb back to it would be counted twice.
 func step(from, to float64) (rise, base float64) {
-	switch {
-	case to >= from:
+	if to >= from {
 		return to - from, to
-	case to < from/2:
+	}
+	if to < from/2 {
 		return max(to, 0), to
 	}
 	return 0, from
@@ -56,13 +56,14 @@ func step(from, to float64) (rise, base float64) {
 // An unknown path stays unknown. A bucket that has forgotten how it started
 // cannot be described by the events that happen to come later.
 func (p *path) observe(v float64, ts int64) {
-	switch {
-	case !p.known():
-	case ts > p.lastTS, ts == p.lastTS && v > p.last:
+	if !p.known() {
+		return
+	}
+	if ts > p.lastTS || ts == p.lastTS && v > p.last {
 		rise, base := step(p.last, v)
 		p.rise += rise
 		p.last, p.lastTS = base, ts
-	case ts < p.firstTS:
+	} else if ts < p.firstTS {
 		rise, _ := step(v, p.first)
 		p.rise += rise
 		p.first, p.firstTS = v, ts
