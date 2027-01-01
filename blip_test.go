@@ -413,6 +413,35 @@ func TestAClockGoingBackDoesNotHoldAnAlert(t *testing.T) {
 	}
 }
 
+// On a real server For is measured by a clock that never goes back, while
+// buckets go by the wall clock, which can. So For can run out on evidence from
+// before the change. Simulated times have only one clock, so the state such a
+// pass would find is written by hand.
+func TestForRunningOutOnOldEvidenceStartsAgain(t *testing.T) {
+	s := newStore()
+	a, err := newAlerter(counterT0, s, []Rule{{Name: "r", Metric: "m",
+		Stat: StatMax, Op: OpGT, Value: 100, For: 30 * time.Second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := a.states["r"]
+	st.State, st.Since, st.mark = StatePending, counterT0.Add(-time.Minute), counterT0.Unix()+3600
+
+	_ = captureLog(t, func() {
+		for sec := int64(0); sec <= 30; sec += 10 {
+			recordAll(t, s, "m", []at{{sec * 1000, 900}})
+			a.evaluateAll(counterT0.Add(time.Duration(sec) * time.Second))
+			want := StatePending
+			if sec == 30 {
+				want = StateFiring
+			}
+			if got := a.Snapshot()[0].State; got != want {
+				t.Errorf("%ds after the clock went back: %s, want %s", sec, got, want)
+			}
+		}
+	})
+}
+
 // A window shorter than a bucket can hold nothing but the bucket still
 // filling, which a rule on too little does not trust. It must look at the last
 // finished one instead of waiting for one that never comes.

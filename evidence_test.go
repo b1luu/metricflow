@@ -105,6 +105,50 @@ func TestBreachesAfter(t *testing.T) {
 	}
 }
 
+// The marked bucket is not newer than itself, for the stats that are shared
+// out between buckets too.
+func TestBreachesAfterLeavesOutTheMarkedBucket(t *testing.T) {
+	s := newStore()
+	counts(t, s, 100, 1)
+	r := Rule{Stat: StatCount, Op: OpGT, Value: 60}
+	for after, want := range map[int64]bool{-10: true, 0: false} {
+		if got := evidenceAt(s, "m", r, 20000).breachesAfter(counterT0.Unix() + after); got != want {
+			t.Errorf("after +%ds: %v, want %v", after, got, want)
+		}
+	}
+
+	// Nothing newer is not a count of zero that reaches a share of zero.
+	r = Rule{Stat: StatCount, Op: OpGTE, Value: 60}
+	if evidenceAt(s, "m", r, 20000).breachesAfter(counterT0.Unix() + 10) {
+		t.Error("no data at all breached the rule")
+	}
+}
+
+// With no bucket to point at, the mark is the newest there is, and with no
+// buckets either, it is the present.
+func TestMarkWithoutABreachingBucket(t *testing.T) {
+	r := Rule{Stat: StatMax, Op: OpGT, Value: 100}
+	s := newStore()
+	if got := evidenceAt(s, "m", r, 35000).mark() - counterT0.Unix(); got != 30 {
+		t.Errorf("no data: mark at %+ds, want +30s", got)
+	}
+	recordAll(t, s, "m", []at{{0, 1}, {10000, 1}})
+	if got := evidenceAt(s, "m", r, 35000).mark() - counterT0.Unix(); got != 10 {
+		t.Errorf("nothing breaching: mark at %+ds, want +10s", got)
+	}
+}
+
+// A sender's clock may run up to ten seconds ahead (§16), which is the next
+// bucket. That one counts. Any later one predates the clock going back.
+func TestEvidenceReachesTheNextBucketAndNoFurther(t *testing.T) {
+	r := Rule{Stat: StatMax, Op: OpGT, Value: 100}
+	s := newStore()
+	recordAll(t, s, "m", []at{{0, 1}, {10000, 900}, {20000, 900}})
+	if got, ok := evidenceAt(s, "m", r, 5000).newestBreach(); !ok || got-counterT0.Unix() != 10 {
+		t.Errorf("newest breach at %+ds (found: %v), want +10s", got-counterT0.Unix(), ok)
+	}
+}
+
 // A steady rate just over the threshold has to breach in every bucket and
 // every run of buckets, wherever in a bucket the check lands. If it did not,
 // a real problem would wait for the first bucket to leave the window.
